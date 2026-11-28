@@ -1,0 +1,114 @@
+"""API integration tests for /health, /predict, and /control endpoints."""
+
+import base64
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+from backend.config import Settings
+from backend.main import create_app
+from backend.ml.collect_data import _generate_synthetic_pose
+
+
+def _make_test_client(tmp_path: Path) -> TestClient:
+    settings = Settings(
+        spotify_client_id="",
+        spotify_client_secret="",
+        spotify_redirect_uri="http://127.0.0.1:8000/callback",
+        spotify_demo_mode=True,
+        spotify_token_path=tmp_path / "token.json",
+        model_path=tmp_path / "missing_model.joblib",
+        confidence_threshold=0.70,
+        cooldown_seconds=1.5,
+        swipe_threshold=0.18,
+        swipe_window_ms=700,
+        host="127.0.0.1",
+        port=8000,
+    )
+    app = create_app(settings=settings)
+    return TestClient(app)
+
+
+def test_health_endpoint(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        res = client.get("/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["demo_mode"] is True
+
+
+def test_predict_endpoint_returns_gesture_and_metadata(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        rng = np.random.default_rng(1)
+        pose = _generate_synthetic_pose("open_palm", rng)
+        landmarks = [{"x": float(p[0]), "y": float(p[1]), "z": float(p[2])} for p in pose]
+
+        res = client.post(
+            "/predict",
+            json={"landmarks": landmarks, "session_id": "api-test", "timestamp_ms": 1000},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["gesture"] == "open_palm"
+    assert body["confidence"] > 0.7
+    assert body["metadata"]["action"] == "play_pause"
+
+
+def test_predict_endpoint_rejects_bad_landmark_count(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        res = client.post("/predict", json={"landmarks": [[0.1, 0.2, 0.0]]})
+    assert res.status_code == 422
+
+
+def test_control_endpoint_all_gestures_and_cooldown(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        # Play/pause toggle
+        r1 = client.post("/control", json={"gesture": "open_palm", "force": True})
+        assert r1.status_code == 200
+        assert r1.json()["status"] == "executed"
+        assert r1.json()["current_track"]["is_playing"] is False
+
+        # Next track
+        r2 = client.post("/control", json={"gesture": "two_fingers", "force": True})
+        assert r2.status_code == 200
+        assert r2.json()["current_track"]["name"] == "Midnight City"
+
+        # Previous track via swipe_left
+        r3 = client.post("/control", json={"gesture": "swipe_left", "force": True})
+        assert r3.status_code == 200
+        assert r3.json()["current_track"]["name"] == "Blinding Lights"
+
+        # Like song via thumbs_up
+        r4 = client.post("/control", json={"gesture": "thumbs_up", "force": True})
+        assert r4.status_code == 200
+        assert r4.json()["current_track"]["is_liked"] is True
+
+        # Mute via pinch
+        r5 = client.post("/control", json={"gesture": "pinch", "force": True})
+        assert r5.status_code == 200
+        assert r5.json()["current_track"]["is_muted"] is True
+
+        # Non-forced call immediately after triggers cooldown
+        r6 = client.post("/control", json={"gesture": "open_palm", "force": False})
+        assert r6.status_code == 200
+        assert r6.json()["status"] == "cooldown"
+
+
+def test_predict_frame_endpoint_handles_image(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        blank = np.zeros((120, 160, 3), dtype=np.uint8)
+        ok, buf = cv2.imencode(".jpg", blank)
+        assert ok
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+        res = client.post(
+            "/predict-frame",
+            json={"image": f"data:image/jpeg;base64,{b64}", "session_id": "frame-test"},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["hand_detected"] is False
+    assert body["gesture"] == "none"

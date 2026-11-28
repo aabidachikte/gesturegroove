@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+
+# Environment & secrets
+.env
+.spotify_token.json
+.cache*
+
+# Data & model binaries
+data/*.csv
+models/*.joblib
+models/*.task
+!data/.gitkeep
+!models/.gitkeep
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
