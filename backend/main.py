@@ -3,23 +3,51 @@
 from __future__ import annotations
 
 import base64
+import html
+import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.config import ACTION_LABELS, BASE_DIR, GESTURE_TO_ACTION, Settings, load_settings
+from backend.config import (
+    ACTION_LABELS,
+    BASE_DIR,
+    GESTURE_HELP,
+    GESTURE_TO_ACTION,
+    Settings,
+    load_settings,
+)
 from backend.ml.detector import GestureClassifier, HandLandmarkDetector
 from backend.spotify_client import SpotifyController
 
 FRONTEND_DIR = BASE_DIR / "frontend"
+logger = logging.getLogger("gesturegroove.auth")
+
+
+def oauth_error_page(title: str, detail: str) -> HTMLResponse:
+    """Render a readable OAuth failure with an obvious retry action."""
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>{title} · GestureGroove</title>
+<style>
+ body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0a0d12;color:#f4f7fb;
+ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+ .box{{max-width:520px;padding:32px;border:1px solid #273344;border-radius:18px;background:#121821}}
+ h1{{margin:0 0 12px;font-size:1.3rem}} p{{color:#93a1b8;line-height:1.6}}
+ code{{background:#1d2735;padding:2px 6px;border-radius:5px;color:#ffdda0}}
+ a{{display:inline-block;margin-top:14px;padding:10px 18px;border-radius:999px;
+ background:#1db954;color:#06170d;text-decoration:none;font-weight:700}}
+</style></head><body><div class="box"><h1>{title}</h1><p>{detail}</p>
+<a href="/auth/login">Try connecting again</a> · <a href="/">Back to app</a></div></body></html>"""
+    )
 
 
 class LandmarkPoint(BaseModel):
@@ -50,6 +78,7 @@ class ControlRequest(BaseModel):
     gesture: Optional[str] = None
     action: Optional[str] = None
     force: bool = False
+    value: Optional[int] = Field(default=None, ge=0, le=100)
 
 
 class ControlResponse(BaseModel):
@@ -91,6 +120,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         confidence_threshold=cfg.confidence_threshold,
         swipe_threshold=cfg.swipe_threshold,
         swipe_window_ms=cfg.swipe_window_ms,
+        stable_frames=cfg.stable_frames,
+        release_frames=cfg.release_frames,
+        hysteresis=cfg.confidence_hysteresis,
+        pinch_enter_ratio=cfg.pinch_enter_ratio,
+        pinch_exit_ratio=cfg.pinch_exit_ratio,
+        min_finger_straightness=cfg.min_finger_straightness,
     )
     spotify = SpotifyController(cfg)
 
@@ -126,6 +161,28 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "demo_mode": app.state.spotify.is_demo_mode,
         }
 
+    @app.get("/gesture-map")
+    def gesture_map() -> Dict[str, Any]:
+        """Single source of truth for the UI gesture guide and voice commands."""
+        return {
+            "gestures": [
+                {
+                    "gesture": gesture,
+                    "action": action,
+                    "label": ACTION_LABELS[action],
+                    "help": GESTURE_HELP.get(gesture, ""),
+                }
+                for gesture, action in GESTURE_TO_ACTION.items()
+            ],
+            "actions": ACTION_LABELS,
+            "stability": {
+                "stable_frames": cfg.stable_frames,
+                "release_frames": cfg.release_frames,
+                "confidence_threshold": cfg.confidence_threshold,
+                "pinch_enter_ratio": cfg.pinch_enter_ratio,
+            },
+        }
+
     @app.get("/auth/status")
     def auth_status() -> Dict[str, Any]:
         return {
@@ -145,18 +202,41 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/callback")
     def auth_callback(
+        request: Request,
         code: Optional[str] = Query(default=None),
         state: Optional[str] = Query(default=None),
         error: Optional[str] = Query(default=None),
-    ) -> RedirectResponse:
+        error_description: Optional[str] = Query(default=None),
+    ) -> Response:
+        raw_url = str(request.url)
+        logger.info(
+            "OAuth callback received: %s",
+            raw_url.replace(code or "__none__", "<redacted>") if code else raw_url,
+        )
         if error:
-            raise HTTPException(status_code=400, detail=f"Spotify OAuth error: {error}")
+            detail = f"Spotify rejected the authorization: <code>{html.escape(error)}</code>."
+            if error_description:
+                detail += f" {html.escape(error_description)}."
+            return oauth_error_page("Connection denied", detail)
         if not code:
-            raise HTTPException(status_code=400, detail="Missing OAuth authorization code.")
+            return oauth_error_page(
+                "No authorization code",
+                "Spotify opened the callback without an authorization code. "
+                "This usually means the login was cancelled or the browser dropped the "
+                "query string. Make sure the redirect URI registered in your Spotify "
+                f"dashboard is exactly <code>{html.escape(cfg.spotify_redirect_uri)}</code>, "
+                "then try again from the app's Connect Spotify button.",
+            )
         try:
             app.state.spotify.exchange_code(code=code, state=state)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            logger.warning("OAuth token exchange failed: %s", exc)
+            return oauth_error_page(
+                "Could not finish connecting",
+                f"Spotify rejected the code exchange: <code>{html.escape(str(exc))}</code>. "
+                "Try connecting again; if it keeps failing, confirm the client ID and "
+                "secret belong to the same Spotify app as the redirect URI.",
+            )
         return RedirectResponse(url="/")
 
     @app.post("/auth/logout")
@@ -268,7 +348,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         app.state.last_control_at = now
         try:
-            outcome = app.state.spotify.execute_action(resolved_action)
+            outcome = app.state.spotify.execute_action(resolved_action, value=req.value)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 

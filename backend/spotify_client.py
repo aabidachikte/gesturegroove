@@ -76,6 +76,7 @@ class SpotifyController:
         self._demo_index: int = 0
         self._demo_playing: bool = True
         self._demo_volume: int = 65
+        self._demo_shuffle: bool = False
         self._demo_liked_ids: set = set()
 
     @property
@@ -218,6 +219,7 @@ class SpotifyController:
             "progress_ms": 42000,
             "volume_percent": self._demo_volume,
             "is_muted": self._demo_volume == 0,
+            "shuffle_state": self._demo_shuffle,
             "is_liked": track["track_id"] in self._demo_liked_ids,
             "device_name": "GestureGroove Demo Player",
             "supports_volume": True,
@@ -241,6 +243,7 @@ class SpotifyController:
                 "progress_ms": 0,
                 "volume_percent": None,
                 "is_muted": False,
+                "shuffle_state": False,
                 "is_liked": False,
                 "device_name": None,
                 "supports_volume": False,
@@ -261,6 +264,7 @@ class SpotifyController:
                 "progress_ms": 0,
                 "volume_percent": None,
                 "is_muted": False,
+                "shuffle_state": False,
                 "is_liked": False,
                 "device_name": None,
                 "supports_volume": False,
@@ -298,6 +302,7 @@ class SpotifyController:
             "progress_ms": int(data.get("progress_ms") or 0),
             "volume_percent": volume,
             "is_muted": volume == 0 if volume is not None else False,
+            "shuffle_state": bool(data.get("shuffle_state", False)),
             "is_liked": is_liked,
             "device_name": device.get("name"),
             "supports_volume": bool(device.get("supports_volume", True)),
@@ -305,10 +310,12 @@ class SpotifyController:
             "authenticated": True,
         }
 
-    def execute_action(self, action: str) -> Dict[str, Any]:
+    def execute_action(
+        self, action: str, value: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Execute a mapped Spotify playback action and return status + track state."""
         if self.is_demo_mode:
-            return self._execute_demo_action(action)
+            return self._execute_demo_action(action, value=value)
 
         if not self.is_authenticated:
             return {
@@ -363,6 +370,37 @@ class SpotifyController:
             resp = self._api_request(
                 "PUT", "/me/player/volume", params={"volume_percent": target_vol}
             )
+        elif action in ("volume_up", "volume_down", "set_volume"):
+            if not current.get("supports_volume"):
+                return {
+                    "status": "unsupported",
+                    "message": "Active Spotify device does not support volume control.",
+                    "current_track": current,
+                }
+            vol = current.get("volume_percent")
+            if vol is None:
+                return {
+                    "status": "no_device",
+                    "message": "No active Spotify device found for volume control.",
+                    "current_track": current,
+                }
+            if action == "set_volume":
+                target_vol = max(0, min(100, int(value if value is not None else vol)))
+            else:
+                step = 10 if action == "volume_up" else -10
+                target_vol = max(0, min(100, int(vol) + step))
+            if target_vol > 0:
+                self._previous_volume = target_vol
+            resp = self._api_request(
+                "PUT", "/me/player/volume", params={"volume_percent": target_vol}
+            )
+            msg = f"Volume set to {target_vol}%."
+        elif action == "shuffle":
+            new_state = not bool(current.get("shuffle_state"))
+            resp = self._api_request(
+                "PUT", "/me/player/shuffle", params={"state": str(new_state).lower()}
+            )
+            msg = "Shuffle on." if new_state else "Shuffle off."
         else:
             raise ValueError(f"Unsupported Spotify action: {action}")
 
@@ -380,7 +418,9 @@ class SpotifyController:
             "current_track": updated_track,
         }
 
-    def _execute_demo_action(self, action: str) -> Dict[str, Any]:
+    def _execute_demo_action(
+        self, action: str, value: Optional[int] = None
+    ) -> Dict[str, Any]:
         if action == "play_pause":
             self._demo_playing = not self._demo_playing
             msg = "Demo: Resumed playback." if self._demo_playing else "Demo: Paused playback."
@@ -404,6 +444,18 @@ class SpotifyController:
             else:
                 self._demo_volume = self._previous_volume or 65
                 msg = f"Demo: Unmuted playback ({self._demo_volume}%)."
+        elif action in ("volume_up", "volume_down", "set_volume"):
+            if action == "set_volume":
+                self._demo_volume = max(0, min(100, int(value if value is not None else 65)))
+            else:
+                step = 10 if action == "volume_up" else -10
+                self._demo_volume = max(0, min(100, self._demo_volume + step))
+            if self._demo_volume > 0:
+                self._previous_volume = self._demo_volume
+            msg = f"Demo: Volume set to {self._demo_volume}%."
+        elif action == "shuffle":
+            self._demo_shuffle = not self._demo_shuffle
+            msg = "Demo: Shuffle on." if self._demo_shuffle else "Demo: Shuffle off."
         else:
             raise ValueError(f"Unsupported Spotify action: {action}")
 

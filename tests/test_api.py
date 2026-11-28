@@ -24,6 +24,12 @@ def _make_test_client(tmp_path: Path) -> TestClient:
         cooldown_seconds=1.5,
         swipe_threshold=0.18,
         swipe_window_ms=700,
+        stable_frames=5,
+        release_frames=3,
+        confidence_hysteresis=0.08,
+        pinch_enter_ratio=0.22,
+        pinch_exit_ratio=0.34,
+        min_finger_straightness=0.45,
         host="127.0.0.1",
         port=8000,
     )
@@ -95,6 +101,37 @@ def test_control_endpoint_all_gestures_and_cooldown(tmp_path: Path) -> None:
         r6 = client.post("/control", json={"gesture": "open_palm", "force": False})
         assert r6.status_code == 200
         assert r6.json()["status"] == "cooldown"
+
+
+def test_gesture_map_keeps_competition_mapping(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        res = client.get("/gesture-map")
+    assert res.status_code == 200
+    gestures = {item["gesture"]: item["action"] for item in res.json()["gestures"]}
+    assert gestures == {
+        "open_palm": "play_pause",
+        "thumbs_up": "like_track",
+        "two_fingers": "next_track",
+        "swipe_left": "previous_track",
+        "pinch": "toggle_mute",
+    }
+
+
+def test_voice_only_actions(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        up = client.post("/control", json={"action": "volume_up", "force": True})
+        assert up.json()["current_track"]["volume_percent"] == 75
+
+        down = client.post("/control", json={"action": "volume_down", "force": True})
+        assert down.json()["current_track"]["volume_percent"] == 65
+
+        shuffle = client.post("/control", json={"action": "shuffle", "force": True})
+        assert shuffle.json()["current_track"]["shuffle_state"] is True
+
+        volume = client.post(
+            "/control", json={"action": "set_volume", "value": 30, "force": True}
+        )
+        assert volume.json()["current_track"]["volume_percent"] == 30
 
 
 def test_predict_frame_endpoint_handles_image(tmp_path: Path) -> None:

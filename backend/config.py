@@ -35,6 +35,23 @@ ACTION_LABELS: Dict[str, str] = {
     "next_track": "Next Track",
     "previous_track": "Previous Track",
     "toggle_mute": "Mute / Unmute",
+    "volume_up": "Volume Up",
+    "volume_down": "Volume Down",
+    "set_volume": "Set Volume",
+    "shuffle": "Toggle Shuffle",
+}
+
+# Actions reachable by voice/keyboard but not by a hand gesture.
+NON_GESTURE_ACTIONS = frozenset(
+    {"volume_up", "volume_down", "set_volume", "shuffle"}
+)
+
+GESTURE_HELP: Dict[str, str] = {
+    "open_palm": "Hold an open hand steady, then release.",
+    "thumbs_up": "Thumb up, fingers folded. Hold steady.",
+    "two_fingers": "Index + middle up, other fingers folded.",
+    "swipe_left": "Open hand, move left quickly — previous track.",
+    "pinch": "Thumb and index tips touching, other fingers extended.",
 }
 
 
@@ -52,6 +69,12 @@ class Settings:
     cooldown_seconds: float
     swipe_threshold: float
     swipe_window_ms: int
+    stable_frames: int
+    release_frames: int
+    confidence_hysteresis: float
+    pinch_enter_ratio: float
+    pinch_exit_ratio: float
+    min_finger_straightness: float
     host: str
     port: int
 
@@ -87,6 +110,12 @@ def load_settings() -> Settings:
         cooldown_seconds=float(os.getenv("GESTURE_COOLDOWN_SECONDS", "1.5")),
         swipe_threshold=float(os.getenv("SWIPE_THRESHOLD", "0.18")),
         swipe_window_ms=int(os.getenv("SWIPE_WINDOW_MS", "700")),
+        stable_frames=max(2, int(os.getenv("GESTURE_STABLE_FRAMES", "5"))),
+        release_frames=max(1, int(os.getenv("GESTURE_RELEASE_FRAMES", "3"))),
+        confidence_hysteresis=float(os.getenv("GESTURE_HYSTERESIS", "0.08")),
+        pinch_enter_ratio=float(os.getenv("PINCH_ENTER_RATIO", "0.22")),
+        pinch_exit_ratio=float(os.getenv("PINCH_EXIT_RATIO", "0.34")),
+        min_finger_straightness=float(os.getenv("MIN_FINGER_STRAIGHTNESS", "0.45")),
         host=os.getenv("HOST", "127.0.0.1"),
         port=int(os.getenv("PORT", "8000")),
     )

@@ -10,11 +10,13 @@ import joblib
 import numpy as np
 
 from backend.config import BASE_DIR, GESTURE_TO_ACTION
+from backend.gesture_state import GestureStabilizer
 from backend.landmarks import (
     HAND_CONNECTIONS,
     SwipeTracker,
     normalize_landmarks,
     parse_landmarks,
+    palm_size,
 )
 
 HAND_LANDMARKER_URL = (
@@ -34,7 +36,7 @@ def heuristic_classify(points: np.ndarray) -> Tuple[str, float, Dict[str, float]
     Expects raw or normalized (21, 3) landmarks. Returns (gesture, confidence, probs).
     """
     wrist = points[0]
-    palm_scale = max(_dist(wrist, points[9]), 1e-4)
+    palm_scale = max(palm_size(points), 1e-4)
 
     # Finger extension ratios relative to wrist vs PIP joint
     index_ext = _dist(wrist, points[8]) > _dist(wrist, points[6]) * 1.12
@@ -46,7 +48,10 @@ def heuristic_classify(points: np.ndarray) -> Tuple[str, float, Dict[str, float]
     thumb_up = (points[4][1] < points[3][1] < points[2][1]) and thumb_tip_dist > 0.45
     pinch_dist = _dist(points[4], points[8]) / palm_scale
 
-    if pinch_dist < 0.35 and (middle_ext or ring_ext or not index_ext):
+    # A pinch needs touching tips AND an otherwise open hand. Without the second
+    # condition a relaxed fist or a stray frame was regularly misread as a pinch.
+    fingers_open = middle_ext and ring_ext and pinky_ext
+    if pinch_dist < 0.22 and fingers_open:
         gesture, conf = "pinch", 0.84
     elif index_ext and middle_ext and ring_ext and pinky_ext:
         gesture, conf = "open_palm", 0.86
@@ -77,12 +82,27 @@ class GestureClassifier:
         confidence_threshold: float = 0.70,
         swipe_threshold: float = 0.18,
         swipe_window_ms: int = 700,
+        stable_frames: int = 5,
+        release_frames: int = 3,
+        hysteresis: float = 0.08,
+        pinch_enter_ratio: float = 0.22,
+        pinch_exit_ratio: float = 0.34,
+        min_finger_straightness: float = 0.45,
     ) -> None:
         self.model_path = Path(model_path)
         self.confidence_threshold = confidence_threshold
         self.swipe_tracker = SwipeTracker(
             threshold=swipe_threshold,
             window_ms=swipe_window_ms,
+        )
+        self.stabilizer = GestureStabilizer(
+            stable_frames=stable_frames,
+            release_frames=release_frames,
+            confidence_threshold=confidence_threshold,
+            hysteresis=hysteresis,
+            pinch_enter_ratio=pinch_enter_ratio,
+            pinch_exit_ratio=pinch_exit_ratio,
+            min_finger_straightness=min_finger_straightness,
         )
         self.pipeline: Any = None
         self.classes: List[str] = []
@@ -125,11 +145,11 @@ class GestureClassifier:
         session_id: str = "default",
         timestamp_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Classify 21 landmarks and check temporal swipe motion."""
+        """Classify 21 landmarks, then require a stable pose before exposing a trigger."""
         points = parse_landmarks(raw_landmarks)
         features = normalize_landmarks(points).reshape(1, -1)
 
-        swipe_detected, delta_x = self.swipe_tracker.update(
+        direction, delta_x = self.swipe_tracker.update_direction(
             wrist_x=float(points[0][0]),
             session_id=session_id,
             timestamp_ms=timestamp_ms,
@@ -150,17 +170,25 @@ class GestureClassifier:
         else:
             gesture, confidence, prob_map = heuristic_classify(points)
 
+        # A swipe must be an intentional motion, not a pinch being dragged around.
+        swipe_detected = direction == "left" and gesture in ("open_palm", "neutral")
+        stable = self.stabilizer.update(
+            raw_gesture=gesture,
+            confidence=confidence,
+            points=points,
+            session_id=session_id,
+            swipe_detected=swipe_detected,
+        )
+
         if swipe_detected:
             gesture = "swipe_left"
             confidence = max(confidence, min(0.98, 0.78 + abs(delta_x)))
             prob_map["swipe_left"] = round(confidence, 4)
+        else:
+            gesture = stable["gesture"]
 
         action = GESTURE_TO_ACTION.get(gesture)
-        is_confident = (
-            gesture != "neutral"
-            and action is not None
-            and confidence >= self.confidence_threshold
-        )
+        is_confident = bool(stable["is_confident"]) and action is not None
 
         return {
             "gesture": gesture,
@@ -174,6 +202,7 @@ class GestureClassifier:
                 "swipe_detected": swipe_detected,
                 "delta_x": round(delta_x, 4),
                 "probabilities": prob_map,
+                **{k: v for k, v in stable.items() if k != "gesture"},
             },
         }
 

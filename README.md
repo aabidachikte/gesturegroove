@@ -14,6 +14,24 @@ Control your Spotify playback without touching your phone or keyboard. **Gesture
 | `swipe_left` | **Previous Track** | Skips to the previous track (`POST /v1/me/player/previous`) |
 | `pinch` | **Mute / Unmute** | Mutes (`volume_percent=0`) and restores previous volume where supported |
 
+**Exact left-swipe gesture:** open your hand and move it quickly to **your left** (toward your left shoulder). The mirrored camera sees this as a decrease in wrist `x` of at least `0.18` within `700 ms`, with consistent frame-to-frame motion. It triggers **Previous Track**. **Next Track is always two fingers** — that mapping is fixed and is not changed by a right swipe.
+
+### Noise-free gesture locking
+
+A single noisy frame can no longer fire an action. Every prediction goes through `backend/gesture_state.py`:
+
+1. **Geometry gate** — a `pinch` is only accepted when thumb and index tips are close (relative to palm size) *and* the other three fingers are extended. A relaxed fist or stray frame is rejected outright.
+2. **Stability** — the same pose must be predicted for `GESTURE_STABLE_FRAMES` consecutive frames before it locks.
+3. **Hysteresis** — keeping a locked pose tolerates a small confidence dip; acquiring a new one needs the full threshold.
+4. **Release to re-arm** — holding a gesture fires exactly once. You must break the pose for `GESTURE_RELEASE_FRAMES` frames before it can fire again.
+5. **Swipe override** — swipes are motion events with their own consistency check and cooldown, and they never fire from a locked pinch.
+
+The UI shows a lock ring while a pose is being confirmed, and the debug fields in `/predict` metadata (`stability`, `stable`, `needs_release`, `rejected_pinch`, `pinch`) make tuning straightforward.
+
+### Voice & keyboard controls
+
+The web UI also supports the Web Speech API (Chrome, Edge, Safari). Say **“play”, “pause”, “next”, “back”, “like”, “mute”, “volume up/down”, “volume to 40”, “shuffle”**, or **“help”**. The on-screen command chips can be clicked as a fallback. Keyboard shortcuts: `Space` play/pause, `←`/`→` skip, `L` like, `M` mute, `V` voice.
+
 ---
 
 ## Architecture
@@ -43,7 +61,8 @@ gesturegroove/
 ├── backend/
 │   ├── __init__.py
 │   ├── config.py              # Environment configuration & gesture mapping
-│   ├── landmarks.py           # 21-landmark normalization & swipe detection
+│   ├── landmarks.py           # Landmark normalization, pinch geometry & swipe tracking
+│   ├── gesture_state.py       # Stability, hysteresis and release-to-re-arm logic
 │   ├── spotify_client.py      # Spotify OAuth 2.0 & Web API playback controls (+ Demo Mode)
 │   ├── main.py                # FastAPI server (/predict, /control, /predict-frame, OAuth, UI)
 │   └── ml/
@@ -93,6 +112,32 @@ pip install -r requirements.txt
    cp .env.example .env
    ```
    > **Note:** If `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` are not configured (or `SPOTIFY_DEMO_MODE=true`), GestureGroove starts in **Demo Mode** with simulated playback state so you can test the webcam, ML pipeline, and UI immediately. Live Spotify playback control requires a **Spotify Premium** account and an active Spotify device.
+
+#### Tuning detection (optional)
+
+All stability knobs live in `.env` (see `.env.example`):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GESTURE_STABLE_FRAMES` | `5` | Consecutive matching frames required before a gesture fires. Raise it if triggers still feel twitchy. |
+| `GESTURE_RELEASE_FRAMES` | `3` | Frames away from the pose before it can fire again. |
+| `GESTURE_HYSTERESIS` | `0.08` | Confidence drop tolerated while a gesture is locked. |
+| `PINCH_ENTER_RATIO` | `0.22` | Max thumb–index tip distance ÷ palm size to *acquire* a pinch. Lower = stricter. |
+| `PINCH_EXIT_RATIO` | `0.34` | Looser release threshold to avoid dropping a valid pinch. |
+| `MIN_FINGER_STRAIGHTNESS` | `0.45` | How extended the other fingers must be for a valid pinch. |
+
+#### Spotify won't connect?
+
+The app silently falls back to Demo Mode when credentials are missing. Check these in order:
+
+1. `cp .env.example .env` **in the project root** (next to `requirements.txt`), then set `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` from your [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) app.
+2. In the same dashboard app, open **Edit settings → Redirect URIs**, add **exactly** `http://127.0.0.1:8000/callback`, and save. If your `.env` sets a different `SPOTIFY_REDIRECT_URI`, that exact value must be registered instead.
+3. Restart the server after editing `.env` — environment files are read once at startup.
+4. Visit `http://127.0.0.1:8000/health`: `spotify_configured` must be `true`. Then the **Connect Spotify** button appears in the header.
+5. Use **http://127.0.0.1:8000**, not `localhost`, so the browser and Spotify redirect agree with the registered URI.
+6. Playback control requires a **Premium** account and an active Spotify device (desktop, web player, etc.). A free account can authorize but cannot be remote-controlled through the Web API.
+
+The UI now shows a **Setup needed** badge and an inline hint when credentials are absent, so this state is no longer silent.
 
 ### 3. Collect Your Custom Gesture Dataset
 
@@ -183,9 +228,11 @@ Trigger a Spotify playback action from a gesture and/or explicit action name.
 ```json
 {
   "gesture": "two_fingers",
-  "action": "next_track"
+  "action": "next_track",
+  "value": null
 }
 ```
+`value` (0–100) is only used by `set_volume` from the volume slider or a spoken “volume to 40”. Voice/keyboard actions are `play_pause`, `like_track`, `next_track`, `previous_track`, `toggle_mute`, `volume_up`, `volume_down`, `set_volume`, and `shuffle`; the five gesture mappings above are unchanged.
 
 **Response:**
 ```json
@@ -214,6 +261,7 @@ Trigger a Spotify playback action from a gesture and/or explicit action name.
 
 ### Additional Endpoints
 - `GET /health` — Server, ML model, and Spotify integration status
+- `GET /gesture-map` — Gesture → action mapping, action labels, and stability settings (UI guide source of truth)
 - `GET /auth/login` — Redirects to Spotify OAuth authorization page
 - `GET /callback` — Spotify OAuth callback handler
 - `GET /auth/status` — Current Spotify authentication and demo mode state

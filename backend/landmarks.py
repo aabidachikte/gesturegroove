@@ -78,10 +78,79 @@ def normalize_landmarks(raw_landmarks: Sequence[Any]) -> np.ndarray:
     return normalized.reshape(-1)
 
 
-class SwipeTracker:
-    """Detects horizontal left-swipe gestures across recent frames per session.
+# Landmark indices: thumb tip 4, index tip 8, middle MCP 9.
+THUMB_TIP = 4
+INDEX_TIP = 8
+MIDDLE_MCP = 9
+FINGER_CHAINS: Tuple[Tuple[int, int, int, int], ...] = (
+    (5, 6, 7, 8),    # index
+    (9, 10, 11, 12),  # middle
+    (13, 14, 15, 16), # ring
+    (17, 18, 19, 20), # pinky
+)
 
-    Assumes mirrored webcam coordinates (leftward user hand movement decreases x).
+
+def palm_size(points: np.ndarray) -> float:
+    """Wrist-to-middle-knuckle distance, used as a scale-invariant hand ruler."""
+    return max(float(np.linalg.norm(points[0] - points[MIDDLE_MCP])), 1e-6)
+
+
+def finger_straightness(points: np.ndarray, chain: Tuple[int, int, int, int]) -> float:
+    """Return 1.0 for a straight finger and <=0 for a sharply bent one."""
+    mcp, pip, _dip, tip = chain
+    first = points[pip] - points[mcp]
+    second = points[tip] - points[pip]
+    n1 = np.linalg.norm(first)
+    n2 = np.linalg.norm(second)
+    if n1 < 1e-8 or n2 < 1e-8:
+        return 0.0
+    return float(np.dot(first / n1, second / n2))
+
+
+def pinch_metrics(points: np.ndarray) -> Dict[str, float]:
+    """Compute the geometric evidence that the hand is making a real pinch.
+
+    ``tip_ratio`` is the thumb-index tip distance divided by palm size. The other
+    fingers must be extended so a relaxed/closed hand is not mistaken for a pinch.
+    """
+    pts = np.asarray(points, dtype=np.float64).reshape(NUM_LANDMARKS, 3)
+    scale = palm_size(pts)
+    tip_distance = float(np.linalg.norm(pts[THUMB_TIP] - pts[INDEX_TIP]))
+    straight = [finger_straightness(pts, chain) for chain in FINGER_CHAINS]
+    return {
+        "tip_distance": round(tip_distance, 6),
+        "tip_ratio": round(tip_distance / scale, 6),
+        "index_straightness": round(straight[0], 4),
+        "other_straightness": round(float(np.mean(straight[1:])), 4),
+    }
+
+
+def is_true_pinch(
+    points: np.ndarray,
+    enter_ratio: float = 0.22,
+    exit_ratio: float = 0.34,
+    min_other_straightness: float = 0.45,
+) -> Tuple[bool, Dict[str, float]]:
+    """Validate pinch geometry with hysteresis.
+
+    ``enter_ratio`` is strict when acquiring a pinch; ``exit_ratio`` is looser so
+    normal hand jitter while holding a pinch does not drop the lock.
+    """
+    metrics = pinch_metrics(points)
+    fingers_ok = metrics["other_straightness"] >= min_other_straightness
+    # Both ratios are exposed so the stabiliser can apply hysteresis on release.
+    metrics["enter_ratio"] = enter_ratio
+    metrics["exit_ratio"] = exit_ratio
+    metrics["fingers_ok"] = float(fingers_ok)
+    return fingers_ok and metrics["tip_ratio"] <= enter_ratio, metrics
+
+
+class SwipeTracker:
+    """Detects horizontal swipe gestures across recent frames per session.
+
+    Both directions are supported. Assumes mirrored webcam coordinates (a leftward
+    user movement decreases x). Movement must be consistent, not just a large net
+    delta caused by jitter or a slowly drifting hand.
     """
 
     def __init__(
@@ -89,24 +158,33 @@ class SwipeTracker:
         threshold: float = 0.18,
         window_ms: int = 700,
         cooldown_ms: int = 1200,
+        min_step: float = 0.004,
+        min_consistency: float = 0.70,
+        min_samples: int = 4,
+        min_span_ms: int = 150,
+        max_step_ratio: float = 0.50,
     ) -> None:
         self.threshold = threshold
         self.window_ms = window_ms
         self.cooldown_ms = cooldown_ms
+        self.min_step = min_step
+        self.min_consistency = min_consistency
+        self.min_samples = min_samples
+        self.min_span_ms = min_span_ms
+        self.max_step_ratio = max_step_ratio
         self._history: Dict[str, Deque[Tuple[int, float]]] = defaultdict(deque)
         self._last_trigger_ms: Dict[str, int] = {}
 
-    def update(
+    def update_direction(
         self,
         wrist_x: float,
         session_id: str = "default",
         timestamp_ms: Optional[int] = None,
-    ) -> Tuple[bool, float]:
-        """Record wrist x position and return (swipe_left_detected, delta_x)."""
+    ) -> Tuple[Optional[str], float]:
+        """Record wrist x and return (direction ``left``/``right``/None, delta_x)."""
         now_ms = int(timestamp_ms if timestamp_ms is not None else time.time() * 1000)
         buf = self._history[session_id]
 
-        # Reset stale or out-of-order history
         if buf and now_ms < buf[-1][0]:
             buf.clear()
 
@@ -115,17 +193,41 @@ class SwipeTracker:
         while buf and buf[0][0] < cutoff:
             buf.popleft()
 
-        if len(buf) < 3:
-            return False, 0.0
+        if len(buf) < self.min_samples or now_ms - buf[0][0] < self.min_span_ms:
+            return None, 0.0
 
         delta_x = buf[-1][1] - buf[0][1]
-        last_trigger = self._last_trigger_ms.get(session_id, -10**12)
-        if delta_x <= -self.threshold and (now_ms - last_trigger) >= self.cooldown_ms:
-            self._last_trigger_ms[session_id] = now_ms
-            buf.clear()
-            return True, float(delta_x)
+        steps = [buf[i][1] - buf[i - 1][1] for i in range(1, len(buf))]
+        # A single large jump is tracker jitter or a pose reset, not a swipe.
+        if any(abs(step) > self.threshold * self.max_step_ratio for step in steps):
+            return None, float(delta_x)
+        moving = [step for step in steps if abs(step) >= self.min_step]
+        if len(moving) < 2 or abs(delta_x) < self.threshold:
+            return None, float(delta_x)
 
-        return False, float(delta_x)
+        direction = "left" if delta_x < 0 else "right"
+        aligned = sum(abs(s) for s in moving if (s < 0) == (delta_x < 0))
+        total = sum(abs(s) for s in moving)
+        if total <= 0 or aligned / total < self.min_consistency:
+            return None, float(delta_x)
+
+        last_trigger = self._last_trigger_ms.get(session_id, -10**12)
+        if now_ms - last_trigger < self.cooldown_ms:
+            return None, float(delta_x)
+
+        self._last_trigger_ms[session_id] = now_ms
+        buf.clear()
+        return direction, float(delta_x)
+
+    def update(
+        self,
+        wrist_x: float,
+        session_id: str = "default",
+        timestamp_ms: Optional[int] = None,
+    ) -> Tuple[bool, float]:
+        """Backwards-compatible left-swipe API: (swipe_left_detected, delta_x)."""
+        direction, delta_x = self.update_direction(wrist_x, session_id, timestamp_ms)
+        return direction == "left", delta_x
 
     def reset(self, session_id: Optional[str] = None) -> None:
         """Clear tracked motion history for one or all sessions."""
