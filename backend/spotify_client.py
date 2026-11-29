@@ -6,7 +6,7 @@ import json
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlencode
 
 import httpx
@@ -88,6 +88,18 @@ class SpotifyController:
     def is_authenticated(self) -> bool:
         """Return True when a Spotify OAuth token is loaded."""
         return bool(self._token_data and self._token_data.get("access_token"))
+
+    @staticmethod
+    def _coerce_bool(value: Any) -> bool:
+        """Accept natural on/off values from voice commands and API clients."""
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("true", "1", "on", "yes", "enable"):
+            return True
+        if text in ("false", "0", "off", "no", "disable"):
+            return False
+        return bool(value)
 
     def _load_token(self, path: Path) -> Optional[Dict[str, Any]]:
         if not path.exists():
@@ -311,7 +323,7 @@ class SpotifyController:
         }
 
     def execute_action(
-        self, action: str, value: Optional[int] = None
+        self, action: str, value: Optional[Union[int, str, bool]] = None
     ) -> Dict[str, Any]:
         """Execute a mapped Spotify playback action and return status + track state."""
         if self.is_demo_mode:
@@ -401,6 +413,58 @@ class SpotifyController:
                 "PUT", "/me/player/shuffle", params={"state": str(new_state).lower()}
             )
             msg = "Shuffle on." if new_state else "Shuffle off."
+        elif action == "set_shuffle":
+            new_state = self._coerce_bool(value)
+            resp = self._api_request(
+                "PUT", "/me/player/shuffle", params={"state": str(new_state).lower()}
+            )
+            msg = "Shuffle on." if new_state else "Shuffle off."
+        elif action in ("play_track", "play_artist"):
+            query = str(value or "").strip()
+            if not query:
+                return {
+                    "status": "no_query",
+                    "message": "Say a song or artist name after 'play'.",
+                    "current_track": current,
+                }
+            kind = "track" if action == "play_track" else "artist"
+            search = self._api_request(
+                "GET", "/search", params={"q": query, "type": kind, "limit": 1}
+            )
+            if search.status_code >= 400:
+                return {
+                    "status": "error",
+                    "message": f"Spotify search failed ({search.status_code}).",
+                    "current_track": current,
+                }
+            items = (search.json().get(f"{kind}s") or {}).get("items") or []
+            played_kind = kind
+
+            # "Play <name>" is ambiguous. If no track matches, fall back to an
+            # artist context so a spoken artist name still does something useful.
+            if not items and kind == "track":
+                search = self._api_request(
+                    "GET", "/search", params={"q": query, "type": "artist", "limit": 1}
+                )
+                if search.status_code < 400:
+                    items = (search.json().get("artists") or {}).get("items") or []
+                    played_kind = "artist"
+
+            if not items:
+                return {
+                    "status": "not_found",
+                    "message": f"No song or artist found for '{query}'.",
+                    "current_track": current,
+                }
+            found = items[0]
+            payload = (
+                {"context_uri": found["uri"]}
+                if played_kind == "artist"
+                else {"uris": [found["uri"]]}
+            )
+            resp = self._api_request("PUT", "/me/player/play", json_body=payload)
+            name = found.get("name", query)
+            msg = f"Playing {played_kind} '{name}'."
         else:
             raise ValueError(f"Unsupported Spotify action: {action}")
 
@@ -419,7 +483,7 @@ class SpotifyController:
         }
 
     def _execute_demo_action(
-        self, action: str, value: Optional[int] = None
+        self, action: str, value: Optional[Union[int, str, bool]] = None
     ) -> Dict[str, Any]:
         if action == "play_pause":
             self._demo_playing = not self._demo_playing
@@ -456,6 +520,35 @@ class SpotifyController:
         elif action == "shuffle":
             self._demo_shuffle = not self._demo_shuffle
             msg = "Demo: Shuffle on." if self._demo_shuffle else "Demo: Shuffle off."
+        elif action == "set_shuffle":
+            self._demo_shuffle = self._coerce_bool(value)
+            msg = "Demo: Shuffle on." if self._demo_shuffle else "Demo: Shuffle off."
+        elif action in ("play_track", "play_artist"):
+            query = str(value or "").strip().lower()
+            if not query:
+                return {
+                    "status": "no_query",
+                    "message": "Say a song or artist name after 'play'.",
+                    "current_track": self._demo_current_track(),
+                }
+            match = next(
+                (
+                    (index, track)
+                    for index, track in enumerate(DEMO_TRACKS)
+                    if query in track["name"].lower()
+                    or any(query in artist.lower() for artist in track["artists"])
+                ),
+                None,
+            )
+            if match is None:
+                return {
+                    "status": "not_found",
+                    "message": f"Demo: no song or artist found for '{query}'.",
+                    "current_track": self._demo_current_track(),
+                }
+            self._demo_index, track = match
+            self._demo_playing = True
+            msg = f"Demo: Playing '{track['name']}' by {', '.join(track['artists'])}."
         else:
             raise ValueError(f"Unsupported Spotify action: {action}")
 

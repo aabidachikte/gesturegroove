@@ -430,6 +430,18 @@ body {
   color: var(--text); font-size: 0.8rem; font-style: italic;
 }
 .transcript.empty { color: var(--muted-2); }
+.transcript.live {
+  border-color: rgba(53, 224, 120, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(53, 224, 120, 0.12), 0 0 18px rgba(29, 185, 84, 0.08);
+}
+.transcript.live::after {
+  content: "";
+  display: inline-block;
+  width: 6px; height: 6px; margin-left: 7px;
+  border-radius: 50%; background: var(--accent-bright);
+  animation: pulse 1s ease-in-out infinite;
+}
+.voice-hint { margin: 8px 0 0; color: var(--muted-2); font-size: 0.7rem; line-height: 1.45; }
 .command-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
 .cmd-chip {
   padding: 6px 10px; border-radius: 999px; border: 1px solid var(--border);

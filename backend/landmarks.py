@@ -107,6 +107,59 @@ def finger_straightness(points: np.ndarray, chain: Tuple[int, int, int, int]) ->
     return float(np.dot(first / n1, second / n2))
 
 
+FINGER_EXTENDED_MIN = 0.55
+FINGER_FOLDED_MAX = 0.20
+
+
+def finger_states(points: np.ndarray) -> Tuple[List[str], List[float]]:
+    """Classify each non-thumb finger as extended, folded, or partial.
+
+    Straightness is a direction test (MCP→PIP vs PIP→tip), so it stays reliable
+    even when a hand is tilted, whereas simple wrist-to-tip distances can call
+    a relaxed or curled hand "open".
+    """
+    pts = np.asarray(points, dtype=np.float64).reshape(NUM_LANDMARKS, 3)
+    straightness = [finger_straightness(pts, chain) for chain in FINGER_CHAINS]
+    states: List[str] = []
+    for value in straightness:
+        if value >= FINGER_EXTENDED_MIN:
+            states.append("extended")
+        elif value <= FINGER_FOLDED_MAX:
+            states.append("folded")
+        else:
+            states.append("partial")
+    return states, straightness
+
+
+def landmark_quality(points: np.ndarray) -> Dict[str, Any]:
+    """Check whether landmarks describe a real, fully visible hand.
+
+    MediaPipe occasionally returns a low-confidence hand from background noise.
+    Those poses are too small or clipped to be trustworthy, so they are dropped
+    before classification instead of being read as "open palm".
+    """
+    pts = np.asarray(points, dtype=np.float64).reshape(NUM_LANDMARKS, 3)
+    xs, ys = pts[:, 0], pts[:, 1]
+    scale = palm_size(pts)
+    span = float(max(xs.max() - xs.min(), ys.max() - ys.min()))
+    margin = 0.15
+    inside = float(
+        np.mean(
+            (xs >= -margin)
+            & (xs <= 1 + margin)
+            & (ys >= -margin)
+            & (ys <= 1 + margin)
+        )
+    )
+    valid = scale >= 0.035 and span >= 0.09 and inside >= 0.80
+    return {
+        "palm_size": round(scale, 4),
+        "span": round(span, 4),
+        "inside_fraction": round(inside, 3),
+        "valid": bool(valid),
+    }
+
+
 def pinch_metrics(points: np.ndarray) -> Dict[str, float]:
     """Compute the geometric evidence that the hand is making a real pinch.
 
@@ -228,6 +281,13 @@ class SwipeTracker:
         """Backwards-compatible left-swipe API: (swipe_left_detected, delta_x)."""
         direction, delta_x = self.update_direction(wrist_x, session_id, timestamp_ms)
         return direction == "left", delta_x
+
+    def recent_speed(self, session_id: str = "default") -> float:
+        """Return the most recent frame-to-frame wrist movement."""
+        buf = self._history.get(session_id)
+        if not buf or len(buf) < 2:
+            return 0.0
+        return abs(buf[-1][1] - buf[-2][1])
 
     def reset(self, session_id: Optional[str] = None) -> None:
         """Clear tracked motion history for one or all sessions."""

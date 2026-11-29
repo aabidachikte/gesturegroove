@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import math
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -14,6 +14,8 @@ from backend.gesture_state import GestureStabilizer
 from backend.landmarks import (
     HAND_CONNECTIONS,
     SwipeTracker,
+    finger_states,
+    landmark_quality,
     normalize_landmarks,
     parse_landmarks,
     palm_size,
@@ -30,44 +32,59 @@ def _dist(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a[:2] - b[:2]))
 
 
+def pose_diagnostics(points: np.ndarray, pinch_enter_ratio: float = 0.22) -> Dict[str, Any]:
+    """Expose the raw geometry behind a prediction for tuning and UI feedback."""
+    states, straightness = finger_states(points)
+    scale = max(palm_size(points), 1e-4)
+    thumb_raised = bool(
+        points[4][1] < points[5][1] - 0.50 * scale
+        and _dist(points[4], points[5]) / scale > 0.42
+        and _dist(points[4], points[8]) / scale > 0.55
+    )
+    return {
+        "finger_states": states,
+        "finger_straightness": [round(float(v), 3) for v in straightness],
+        "thumb_raised": thumb_raised,
+        "pinch_ratio": round(_dist(points[4], points[8]) / scale, 4),
+        "pinch_limit": pinch_enter_ratio,
+        "hand_quality": landmark_quality(points),
+    }
+
+
 def heuristic_classify(points: np.ndarray) -> Tuple[str, float, Dict[str, float]]:
-    """Lightweight geometric fallback classifier when no joblib model is trained yet.
+    """Classify a hand from explicit finger states, not loose distance ratios.
 
-    Expects raw or normalized (21, 3) landmarks. Returns (gesture, confidence, probs).
+    The four non-thumb fingers are measured by joint straightness. This keeps
+    pinch (folded index + three extended fingers), thumbs-up (four folded fingers
+    + raised thumb), two fingers, and open palm geometrically distinct.
     """
-    wrist = points[0]
-    palm_scale = max(palm_size(points), 1e-4)
+    stats = pose_diagnostics(points)
+    states = stats["finger_states"]
+    extended = [state == "extended" for state in states]
+    folded = [state == "folded" for state in states]
+    any_partial = any(state == "partial" for state in states)
+    thumb_raised = stats["thumb_raised"]
+    pinch_ok = stats["pinch_ratio"] < 0.22
 
-    # Finger extension ratios relative to wrist vs PIP joint
-    index_ext = _dist(wrist, points[8]) > _dist(wrist, points[6]) * 1.12
-    middle_ext = _dist(wrist, points[12]) > _dist(wrist, points[10]) * 1.12
-    ring_ext = _dist(wrist, points[16]) > _dist(wrist, points[14]) * 1.12
-    pinky_ext = _dist(wrist, points[20]) > _dist(wrist, points[18]) * 1.12
-
-    thumb_tip_dist = _dist(points[4], points[5]) / palm_scale
-    thumb_up = (points[4][1] < points[3][1] < points[2][1]) and thumb_tip_dist > 0.45
-    pinch_dist = _dist(points[4], points[8]) / palm_scale
-
-    # A pinch needs touching tips AND an otherwise open hand. Without the second
-    # condition a relaxed fist or a stray frame was regularly misread as a pinch.
-    fingers_open = middle_ext and ring_ext and pinky_ext
-    if pinch_dist < 0.22 and fingers_open:
-        gesture, conf = "pinch", 0.84
-    elif index_ext and middle_ext and ring_ext and pinky_ext:
-        gesture, conf = "open_palm", 0.86
-    elif index_ext and middle_ext and not ring_ext and not pinky_ext:
-        gesture, conf = "two_fingers", 0.85
-    elif thumb_up and not index_ext and not middle_ext and not ring_ext and not pinky_ext:
-        gesture, conf = "thumbs_up", 0.83
+    # Order matters: touching thumb/index tips plus three straight fingers is a
+    # pinch regardless of how the index PIP joint happens to be angled.
+    if pinch_ok and all(extended[1:]):
+        gesture, conf = "pinch", 0.88
+    elif thumb_raised and all(folded):
+        gesture, conf = "thumbs_up", 0.87
+    elif extended[0] and extended[1] and folded[2] and folded[3] and not any_partial:
+        gesture, conf = "two_fingers", 0.86
+    elif all(extended) and not any_partial:
+        gesture, conf = "open_palm", 0.90
     else:
-        gesture, conf = "neutral", 0.72
+        gesture, conf = "neutral", 0.55
 
     probs = {
-        "open_palm": 0.04,
-        "thumbs_up": 0.04,
-        "two_fingers": 0.04,
-        "pinch": 0.04,
-        "neutral": 0.04,
+        "open_palm": 0.03,
+        "thumbs_up": 0.03,
+        "two_fingers": 0.03,
+        "pinch": 0.03,
+        "neutral": 0.03,
     }
     probs[gesture] = conf
     return gesture, conf, probs
@@ -108,6 +125,7 @@ class GestureClassifier:
         self.classes: List[str] = []
         self.model_type: str = "heuristic_fallback"
         self.metrics: Dict[str, Any] = {}
+        self._swipe_hold_until: Dict[str, int] = {}
         self.load()
 
     def load(self) -> bool:
@@ -148,12 +166,16 @@ class GestureClassifier:
         """Classify 21 landmarks, then require a stable pose before exposing a trigger."""
         points = parse_landmarks(raw_landmarks)
         features = normalize_landmarks(points).reshape(1, -1)
+        now_ms = int(timestamp_ms if timestamp_ms is not None else time.time() * 1000)
 
         direction, delta_x = self.swipe_tracker.update_direction(
             wrist_x=float(points[0][0]),
             session_id=session_id,
             timestamp_ms=timestamp_ms,
         )
+        hand_speed = self.swipe_tracker.recent_speed(session_id)
+        moving = hand_speed >= 0.014
+        swipe_hold_active = now_ms < self._swipe_hold_until.get(session_id, 0)
 
         if self.pipeline is not None:
             if hasattr(self.pipeline, "predict_proba"):
@@ -172,17 +194,27 @@ class GestureClassifier:
 
         # A swipe must be an intentional motion, not a pinch being dragged around.
         swipe_detected = direction == "left" and gesture in ("open_palm", "neutral")
+        if swipe_detected or swipe_hold_active:
+            self._swipe_hold_until[session_id] = now_ms + 900
+
+        # Static poses cannot lock while the hand is moving or just after a swipe.
+        # This stops an open palm from flickering back during a left swipe.
+        raw_for_lock = (
+            "neutral"
+            if (swipe_detected or swipe_hold_active or moving)
+            else gesture
+        )
         stable = self.stabilizer.update(
-            raw_gesture=gesture,
+            raw_gesture=raw_for_lock,
             confidence=confidence,
             points=points,
             session_id=session_id,
             swipe_detected=swipe_detected,
         )
 
-        if swipe_detected:
+        if swipe_detected or swipe_hold_active:
             gesture = "swipe_left"
-            confidence = max(confidence, min(0.98, 0.78 + abs(delta_x)))
+            confidence = max(confidence, min(0.98, 0.82 + abs(delta_x)))
             prob_map["swipe_left"] = round(confidence, 4)
         else:
             gesture = stable["gesture"]
@@ -200,7 +232,11 @@ class GestureClassifier:
                 "is_confident": is_confident,
                 "confidence_threshold": self.confidence_threshold,
                 "swipe_detected": swipe_detected,
+                "swipe_hold": swipe_hold_active and not swipe_detected,
                 "delta_x": round(delta_x, 4),
+                "hand_speed": round(hand_speed, 4),
+                "moving": moving,
+                "pose": pose_diagnostics(points, self.stabilizer.pinch_enter_ratio),
                 "probabilities": prob_map,
                 **{k: v for k, v in stable.items() if k != "gesture"},
             },
@@ -213,8 +249,8 @@ class HandLandmarkDetector:
     def __init__(
         self,
         max_num_hands: int = 1,
-        min_detection_confidence: float = 0.65,
-        min_tracking_confidence: float = 0.60,
+        min_detection_confidence: float = 0.75,
+        min_tracking_confidence: float = 0.70,
         task_model_path: Optional[Path] = None,
     ) -> None:
         try:

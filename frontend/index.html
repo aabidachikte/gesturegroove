@@ -100,7 +100,7 @@
           </div>
           <div class="stage-footer hidden" id="stage-footer">
             <span id="lock-status">Waiting for a steady pose…</span>
-            <span id="pinch-readout">Pinch —</span>
+            <span id="pinch-readout">Pose —</span>
           </div>
         </div>
 
@@ -196,15 +196,18 @@
             <svg class="icon"><use href="#i-mic" /></svg>
             <span id="voice-btn-text">Start listening</span>
           </button>
-          <p id="voice-status" class="voice-status">Try “next track”, “mute”, or “volume up”.</p>
+          <p id="voice-status" class="voice-status">Say what you want — no stop button needed.</p>
           <div id="voice-transcript" class="transcript empty">Waiting for a command…</div>
+          <p class="voice-hint">Your last phrase stays visible while listening. Try “play Bohemian Rhapsody” or “play artist Dua Lipa”.</p>
           <div class="command-chips">
-            <button class="cmd-chip" data-voice="play pause">“play”</button>
+            <button class="cmd-chip" data-voice="play midnight city">“play Midnight City”</button>
+            <button class="cmd-chip" data-voice="play artist dua lipa">“play artist Dua Lipa”</button>
             <button class="cmd-chip" data-voice="next track">“next”</button>
             <button class="cmd-chip" data-voice="previous track">“back”</button>
             <button class="cmd-chip" data-voice="like this song">“like”</button>
-            <button class="cmd-chip" data-voice="mute">“mute”</button>
-            <button class="cmd-chip" data-voice="volume up">“volume up”</button>
+            <button class="cmd-chip" data-voice="volume to forty">“volume to 40”</button>
+            <button class="cmd-chip" data-voice="shuffle on">“shuffle on”</button>
+            <button class="cmd-chip" data-voice="help">“help”</button>
           </div>
         </section>
 

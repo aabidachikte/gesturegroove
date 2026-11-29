@@ -39,19 +39,30 @@ ACTION_LABELS: Dict[str, str] = {
     "volume_down": "Volume Down",
     "set_volume": "Set Volume",
     "shuffle": "Toggle Shuffle",
+    "set_shuffle": "Shuffle On / Off",
+    "play_track": "Play Named Track",
+    "play_artist": "Play Named Artist",
 }
 
 # Actions reachable by voice/keyboard but not by a hand gesture.
 NON_GESTURE_ACTIONS = frozenset(
-    {"volume_up", "volume_down", "set_volume", "shuffle"}
+    {
+        "volume_up",
+        "volume_down",
+        "set_volume",
+        "shuffle",
+        "set_shuffle",
+        "play_track",
+        "play_artist",
+    }
 )
 
 GESTURE_HELP: Dict[str, str] = {
-    "open_palm": "Hold an open hand steady, then release.",
-    "thumbs_up": "Thumb up, fingers folded. Hold steady.",
-    "two_fingers": "Index + middle up, other fingers folded.",
+    "open_palm": "All four fingers straight and open. Hold steady.",
+    "thumbs_up": "Thumb raised, all four fingers folded.",
+    "two_fingers": "Index + middle straight, ring + pinky folded.",
     "swipe_left": "Open hand, move left quickly — previous track.",
-    "pinch": "Thumb and index tips touching, other fingers extended.",
+    "pinch": "Thumb + index tips touching, middle/ring/pinky straight.",
 }
 
 

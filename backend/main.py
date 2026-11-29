@@ -25,11 +25,33 @@ from backend.config import (
     Settings,
     load_settings,
 )
+from backend.landmarks import landmark_quality, parse_landmarks
 from backend.ml.detector import GestureClassifier, HandLandmarkDetector
 from backend.spotify_client import SpotifyController
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 logger = logging.getLogger("gesturegroove.auth")
+
+
+def _no_hand_response(
+    classifier: GestureClassifier, reason: str, quality: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Return a consistent 'no usable hand' frame response."""
+    return {
+        "hand_detected": False,
+        "landmarks": None,
+        "handedness": None,
+        "gesture": "none",
+        "confidence": 0.0,
+        "metadata": {
+            "model_type": classifier.model_type,
+            "using_trained_model": classifier.using_trained_model,
+            "action": None,
+            "is_confident": False,
+            "hand_reason": reason,
+            "hand_quality": quality or {},
+        },
+    }
 
 
 def oauth_error_page(title: str, detail: str) -> HTMLResponse:
@@ -78,7 +100,7 @@ class ControlRequest(BaseModel):
     gesture: Optional[str] = None
     action: Optional[str] = None
     force: bool = False
-    value: Optional[int] = Field(default=None, ge=0, le=100)
+    value: Optional[Union[int, str]] = None
 
 
 class ControlResponse(BaseModel):
@@ -293,19 +315,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         landmarks, handedness = detector.extract_from_bgr(frame, draw=False)
         if landmarks is None:
-            return {
-                "hand_detected": False,
-                "landmarks": None,
-                "handedness": None,
-                "gesture": "none",
-                "confidence": 0.0,
-                "metadata": {
-                    "model_type": app.state.classifier.model_type,
-                    "using_trained_model": app.state.classifier.using_trained_model,
-                    "action": None,
-                    "is_confident": False,
-                },
-            }
+            return _no_hand_response(app.state.classifier, "no_hand")
+        # MediaPipe can report a hand from noise or a clipped edge of the frame.
+        # Those poses must never be allowed to become an open-palm trigger.
+        quality = landmark_quality(parse_landmarks(landmarks))
+        if not quality["valid"]:
+            return _no_hand_response(app.state.classifier, "low_quality", quality)
 
         prediction = app.state.classifier.predict(
             raw_landmarks=landmarks,
@@ -335,6 +350,27 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 detail=f"Unsupported action '{resolved_action}'.",
             )
 
+        value = req.value
+        if resolved_action == "set_volume":
+            try:
+                volume = int(str(value))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="set_volume requires a number from 0 to 100."
+                ) from exc
+            if not 0 <= volume <= 100:
+                raise HTTPException(
+                    status_code=422, detail="set_volume requires a number from 0 to 100."
+                )
+            value = volume
+        elif resolved_action in ("play_track", "play_artist"):
+            if not isinstance(value, str) or not value.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{resolved_action} requires a song or artist name.",
+                )
+            value = value.strip()
+
         now = time.monotonic()
         if not req.force and (now - app.state.last_control_at) < cfg.cooldown_seconds:
             remaining = round(cfg.cooldown_seconds - (now - app.state.last_control_at), 2)
@@ -348,7 +384,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
         app.state.last_control_at = now
         try:
-            outcome = app.state.spotify.execute_action(resolved_action, value=req.value)
+            outcome = app.state.spotify.execute_action(resolved_action, value=value)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 

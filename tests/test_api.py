@@ -134,6 +134,44 @@ def test_voice_only_actions(tmp_path: Path) -> None:
         assert volume.json()["current_track"]["volume_percent"] == 30
 
 
+def test_voice_search_and_explicit_shuffle_actions(tmp_path: Path) -> None:
+    with _make_test_client(tmp_path) as client:
+        track = client.post(
+            "/control",
+            json={"action": "play_track", "value": "levitating", "force": True},
+        )
+        assert track.status_code == 200
+        assert track.json()["status"] == "executed"
+        assert track.json()["current_track"]["name"] == "Levitating"
+
+        artist = client.post(
+            "/control",
+            json={"action": "play_artist", "value": "the weeknd", "force": True},
+        )
+        assert artist.status_code == 200
+        assert artist.json()["current_track"]["name"] == "Blinding Lights"
+
+        missing = client.post(
+            "/control",
+            json={"action": "play_track", "value": "not a real song", "force": True},
+        )
+        assert missing.status_code == 200
+        assert missing.json()["status"] == "not_found"
+
+        bad = client.post("/control", json={"action": "play_track", "force": True})
+        assert bad.status_code == 422
+
+        off = client.post(
+            "/control", json={"action": "set_shuffle", "value": False, "force": True}
+        )
+        assert off.json()["current_track"]["shuffle_state"] is False
+
+        on = client.post(
+            "/control", json={"action": "set_shuffle", "value": "on", "force": True}
+        )
+        assert on.json()["current_track"]["shuffle_state"] is True
+
+
 def test_predict_frame_endpoint_handles_image(tmp_path: Path) -> None:
     with _make_test_client(tmp_path) as client:
         blank = np.zeros((120, 160, 3), dtype=np.uint8)

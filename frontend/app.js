@@ -16,6 +16,9 @@ const ACTION_TEXT = {
   volume_down: "Volume Down",
   set_volume: "Set Volume",
   shuffle: "Toggle Shuffle",
+  set_shuffle: "Shuffle On / Off",
+  play_track: "Play Song",
+  play_artist: "Play Artist",
 };
 
 const GESTURE_META = {
@@ -95,6 +98,11 @@ let frameCount = 0;
 let fpsWindowStart = Date.now();
 let voiceEnabled = false;
 let recognition = null;
+let recognitionActive = false;
+let voiceFinalText = "";
+let voiceInterimText = "";
+let voiceLastSaid = "";
+let voiceCommitTimer = null;
 let currentTrack = null;
 
 function pretty(value) {
@@ -314,14 +322,25 @@ function renderPrediction(pred) {
 
   els.gestureName.textContent = pretty(gesture);
   if (!pred.hand_detected) {
-    els.gestureHint.textContent = "Show your hand to begin";
-    els.lockStatus.textContent = "Waiting for hand…";
+    if (meta.hand_reason === "low_quality") {
+      els.gestureHint.textContent = "Move your hand fully into frame";
+      els.lockStatus.textContent = "Small or clipped hand ignored — no false trigger.";
+    } else {
+      els.gestureHint.textContent = "Show your hand to begin";
+      els.lockStatus.textContent = "Waiting for hand…";
+    }
+  } else if (meta.swipe_hold) {
+    els.gestureHint.textContent = "Swipe complete — hold steady";
+    els.lockStatus.textContent = "Previous track fired. Keep still to re-arm the next gesture.";
+  } else if (meta.moving) {
+    els.gestureHint.textContent = "Hand moving — hold still to lock";
+    els.lockStatus.textContent = "Static poses are paused while your hand is moving.";
   } else if (meta.stable) {
     els.gestureHint.textContent = "Locked — release to re-arm";
     els.lockStatus.textContent = "Locked in. Release the pose to trigger again.";
   } else if (meta.rejected_pinch) {
     els.gestureHint.textContent = "Pinch needs open fingers";
-    els.lockStatus.textContent = "Tips close, but other fingers must be extended.";
+    els.lockStatus.textContent = "Middle, ring and pinky must be straight.";
   } else if (gesture !== "none") {
     els.gestureHint.textContent = "Hold steady to lock";
     els.lockStatus.textContent = `Hold ${pretty(gesture)} steady to lock it in…`;
@@ -330,12 +349,17 @@ function renderPrediction(pred) {
     els.lockStatus.textContent = "Waiting for a steady pose…";
   }
 
-  if (meta.pinch) {
+  const pose = meta.pose;
+  if (pose?.finger_states?.length === 4) {
+    const short = pose.finger_states.map((state) => state[0].toUpperCase()).join(" ");
+    const ratio = Math.round(pose.pinch_ratio * 100);
+    els.pinchReadout.textContent = `Fingers ${short} · pinch ${ratio}%`;
+  } else if (meta.pinch) {
     const ratio = Math.round(meta.pinch.tip_ratio * 100);
     const limit = Math.round(meta.pinch.enter_ratio * 100);
     els.pinchReadout.textContent = `Pinch ${ratio}% / ${limit}%`;
   } else {
-    els.pinchReadout.textContent = "Pinch —";
+    els.pinchReadout.textContent = "Pose —";
   }
 
   const now = Date.now();
@@ -438,57 +462,225 @@ function stopCamera() {
 
 /* ---------- Voice commands ---------- */
 
-const VOICE_PATTERNS = [
-  { pattern: /\b(play|resume|start music)\b/, action: "play_pause" },
-  { pattern: /\b(pause|stop music)\b/, action: "play_pause" },
-  { pattern: /\b(next|skip|forward)\b/, action: "next_track" },
-  { pattern: /\b(previous|back|go back|last track)\b/, action: "previous_track" },
-  { pattern: /\b(like|love|favorite|favourite|save this)\b/, action: "like_track" },
-  { pattern: /\b(mute|unmute)\b/, action: "toggle_mute" },
-  { pattern: /\b(shuffle)\b/, action: "shuffle" },
-];
+const NUMBER_WORDS = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13,
+  fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18,
+  nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60,
+  seventy: 70, eighty: 80, ninety: 90, hundred: 100,
+};
 
-function handleVoiceCommand(text, fromChip = false) {
-  const command = (text || "").trim().toLowerCase();
-  if (!command) return;
-  els.voiceTranscript.textContent = `“${text.trim()}”`;
-  els.voiceTranscript.classList.remove("empty");
+function wordsToNumber(text) {
+  const cleaned = String(text || "")
+    .toLowerCase()
+    .replace(/[\s-]+and[\s-]+/g, " ")
+    .trim();
+  if (/^\d{1,3}$/.test(cleaned)) {
+    return Math.max(0, Math.min(100, Number(cleaned)));
+  }
+  const parts = cleaned.split(/[\s-]+/).filter(Boolean);
+  if (!parts.length || parts.some((part) => NUMBER_WORDS[part] === undefined)) {
+    return null;
+  }
+  let total = 0;
+  let current = 0;
+  for (const part of parts) {
+    const value = NUMBER_WORDS[part];
+    if (value === 100) {
+      current = (current || 1) * 100;
+    } else {
+      current += value;
+    }
+  }
+  return Math.max(0, Math.min(100, total + current));
+}
 
-  if (/\b(stop listening|turn off voice|close mic)\b/.test(command)) {
-    if (voiceEnabled) toggleVoice();
+function cleanVoiceName(text) {
+  return String(text || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/, "")
+    .replace(/^(?:please|kindly)\s+/, "")
+    .replace(/\s+(?:on\s+spotify|for\s+me|please)$/, "")
+    .replace(/^(?:the|a|an|some|my)\s+/, "")
+    .replace(/^(?:song|track)\s+by\s+/, "")
+    .replace(/^(?:song|track)\s+/, "")
+    .trim();
+}
+
+function isGenericPlay(command) {
+  return /^(?:please\s+)?(?:play|play\s+pause|play\s+(?:the|some|my)?\s*(?:music|playlist|it|this|something)(?:\s+song)?|resume|continue(?:\s+music)?|start(?:\s+(?:the\s+)?music|\s+playback)?)$/.test(command);
+}
+
+function setVoiceStatus(text) {
+  els.voiceStatus.textContent = text;
+}
+
+function currentVoiceText() {
+  return `${voiceFinalText} ${voiceInterimText}`.replace(/\s+/g, " ").trim();
+}
+
+function renderVoiceTranscript(text, live = false) {
+  const shown = String(text ?? voiceLastSaid).trim();
+  els.voiceTranscript.textContent = shown ? `“${shown}”` : "Waiting for a command…";
+  els.voiceTranscript.classList.toggle("empty", !shown);
+  els.voiceTranscript.classList.toggle("live", Boolean(live));
+}
+
+function setVoiceUI() {
+  els.voiceToggleBtn.classList.toggle("listening", voiceEnabled);
+  els.voiceBtnText.textContent = voiceEnabled ? "Stop listening" : "Start listening";
+  els.voiceBadge.textContent = voiceEnabled ? "Listening" : "Ready";
+  els.voiceBadge.className = `pill ${voiceEnabled ? "pill-green" : "pill-muted"}`;
+}
+
+function clearVoiceCommitTimer() {
+  if (voiceCommitTimer !== null) {
+    window.clearTimeout(voiceCommitTimer);
+    voiceCommitTimer = null;
+  }
+}
+
+function commitVoiceUtterance({ restart = true } = {}) {
+  clearVoiceCommitTimer();
+  const spoken = currentVoiceText();
+  voiceFinalText = "";
+  voiceInterimText = "";
+  renderVoiceTranscript();
+  if (spoken) handleVoiceCommand(spoken);
+  // Restarting the recognizer clears its result buffer, so each sentence is
+  // handled once. The restart itself is automatic in recognition.onend.
+  if (restart && voiceEnabled && recognition) {
+    try { recognition.stop(); } catch (_) { /* already stopped */ }
+  }
+}
+
+function scheduleVoiceCommit(immediate = false) {
+  clearVoiceCommitTimer();
+  if (immediate) {
+    commitVoiceUtterance();
     return;
   }
-  if (/\b(help|commands)\b/.test(command)) {
-    els.voiceStatus.textContent = "Try: play, pause, next, back, like, mute, volume up/down, shuffle.";
+  // A short pause after speech (or final punctuation) means the sentence is
+  // complete — no need to press the stop button between commands.
+  voiceCommitTimer = window.setTimeout(() => commitVoiceUtterance(), 900);
+}
+
+function handleVoiceCommand(text, fromChip = false) {
+  const original = String(text || "").trim();
+  const command = original.toLowerCase().replace(/[.!?]+$/, "").replace(/\s+/g, " ").trim();
+  if (!command) return;
+
+  voiceLastSaid = original;
+  renderVoiceTranscript(original);
+  setVoiceStatus(fromChip ? "Command sent from chip." : "Heard it — running the command.");
+
+  if (/\b(stop listening|turn off voice|stop voice|close mic)\b/.test(command)) {
+    if (voiceEnabled) toggleVoice();
+    setVoiceStatus("Voice stopped. Last command stays on screen.");
+    return;
+  }
+  if (/\b(help|commands|what can i say)\b/.test(command)) {
+    setVoiceStatus("Try: play <song>, play artist <name>, next, back, like, mute, volume to 40, shuffle on, help.");
     logEvent("Voice: command list shown.");
     return;
   }
 
-  const volumeMatch = command.match(/volume\s+(?:to\s+)?(\d{1,3})/);
-  if (volumeMatch) {
-    const value = Math.max(0, Math.min(100, Number(volumeMatch[1])));
-    sendControl("set_volume", { value, source: "voice" });
+  if (/\b(?:shuffle off|turn off shuffle|turn (?:the )?shuffle off|disable shuffle|no shuffle)\b/.test(command)) {
+    sendControl("set_shuffle", { value: false, source: "voice" });
     return;
   }
-  if (/\b(volume up|louder)\b/.test(command)) {
-    sendControl("volume_up", { source: "voice" });
+  if (/\b(?:shuffle on|turn (?:the )?shuffle on|enable shuffle)\b/.test(command)) {
+    sendControl("set_shuffle", { value: true, source: "voice" });
     return;
   }
-  if (/\b(volume down|quieter|softer)\b/.test(command)) {
-    sendControl("volume_down", { source: "voice" });
+  if (/\bshuffle\b/.test(command)) {
+    sendControl("shuffle", { source: "voice" });
     return;
   }
 
-  for (const { pattern, action } of VOICE_PATTERNS) {
-    if (pattern.test(command)) {
-      sendControl(action, { source: "voice" });
+  if (/\b(?:volume up|turn (?:the )?volume up|louder|raise (?:the )?volume|crank (?:it|the volume) up|turn it up)\b/.test(command)) {
+    sendControl("volume_up", { source: "voice" });
+    return;
+  }
+  if (/\b(?:volume down|turn (?:the )?volume down|turn down (?:the )?volume|quieter|softer|lower (?:the )?volume|turn it down)\b/.test(command)) {
+    sendControl("volume_down", { source: "voice" });
+    return;
+  }
+  const volumeMatch = command.match(/\b(?:set\s+)?volume\s+(?:to\s+)?([\w-]+(?:\s+(?!percent\b)[\w-]+){0,2})(?:\s+percent)?\b/);
+  if (volumeMatch) {
+    const value = wordsToNumber(volumeMatch[1]);
+    if (value !== null) {
+      sendControl("set_volume", { value, source: "voice" });
       return;
     }
   }
 
-  els.voiceStatus.textContent = ` Didn’t catch a command in “${text.trim()}”. Say “help” for options.`;
-  logEvent(`Voice: unrecognized command “${text.trim()}”.`, "warn");
-  if (fromChip) els.voiceStatus.textContent = "Tap a command chip or say it out loud.";
+  if (/\b(?:next|skip|forward|go forward|next track|next song|skip this(?: song)?)\b/.test(command)) {
+    sendControl("next_track", { source: "voice" });
+    return;
+  }
+  if (/\b(?:previous|back|go back|last track|previous track|previous song|rewind)\b/.test(command)) {
+    sendControl("previous_track", { source: "voice" });
+    return;
+  }
+  if (/\b(?:like|love|favorite|favourite|save this(?: song)?|add to liked(?: songs)?)\b/.test(command)) {
+    sendControl("like_track", { source: "voice" });
+    return;
+  }
+
+  const wantsUnmute = /\b(?:unmute|turn (?:the )?sound on|mute off)\b/.test(command);
+  const wantsMute = /\b(?:mute|silence|turn (?:the )?sound off|mute on)\b/.test(command);
+  if (wantsUnmute || wantsMute) {
+    const isMuted = Boolean(currentTrack && (currentTrack.is_muted || currentTrack.volume_percent === 0));
+    const knownUnmuted = Boolean(currentTrack && !isMuted);
+    if ((wantsUnmute && knownUnmuted) || (wantsMute && isMuted)) {
+      setVoiceStatus(wantsUnmute ? "Playback is already unmuted." : "Playback is already muted.");
+      return;
+    }
+    sendControl("toggle_mute", { source: "voice" });
+    return;
+  }
+
+  const artistMatch = command.match(/\bplay\s+(?:the\s+)?artist\s+(.+)/);
+  if (artistMatch) {
+    const value = cleanVoiceName(artistMatch[1]);
+    if (value) {
+      sendControl("play_artist", { value, source: "voice" });
+      return;
+    }
+  }
+  const songMatch = command.match(/\bplay\s+(?:the\s+)?(?:song|track)\s+(.+)/);
+  if (songMatch) {
+    const value = cleanVoiceName(songMatch[1]);
+    if (value) {
+      sendControl("play_track", { value, source: "voice" });
+      return;
+    }
+  }
+  if (isGenericPlay(command) || /\b(?:pause|stop music|stop playback|stop the music|halt)\b/.test(command)) {
+    sendControl("play_pause", { source: "voice" });
+    return;
+  }
+  const namedMatch = command.match(/^(?:please\s+)?(?:play|start\s+playing)\s+(.+)$/);
+  if (namedMatch) {
+    const value = cleanVoiceName(namedMatch[1]);
+    if (value) {
+      sendControl("play_track", { value, source: "voice" });
+      return;
+    }
+  }
+
+  setVoiceStatus(`Didn’t catch a command in “${original}”. Say “help” for examples.`);
+  logEvent(`Voice: unrecognized command “${original}”.`, "warn");
+}
+
+function startRecognition() {
+  if (!recognition || !voiceEnabled || recognitionActive) return;
+  try {
+    recognition.start();
+    recognitionActive = true;
+  } catch (_) { /* already starting */ }
 }
 
 function setupVoice() {
@@ -502,53 +694,72 @@ function setupVoice() {
 
   recognition = new SpeechRecognition();
   recognition.continuous = true;
-  recognition.interimResults = false;
+  recognition.interimResults = true;
   recognition.lang = "en-US";
   recognition.maxAlternatives = 1;
 
   recognition.onresult = (event) => {
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      if (event.results[i].isFinal) {
-        handleVoiceCommand(event.results[i][0].transcript);
-      }
+    const finals = [];
+    const interim = [];
+    for (let i = 0; i < event.results.length; i++) {
+      const text = (event.results[i][0] || {}).transcript || "";
+      if (!text.trim()) continue;
+      if (event.results[i].isFinal) finals.push(text.trim());
+      else interim.push(text.trim());
     }
+    voiceFinalText = finals.join(" ");
+    voiceInterimText = interim.join(" ");
+    const spoken = currentVoiceText();
+    if (!spoken) return;
+    renderVoiceTranscript(spoken, true);
+    setVoiceStatus("Heard you — finishing the command…");
+    scheduleVoiceCommit(/[.!?]$/.test(spoken));
   };
   recognition.onerror = (event) => {
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       voiceEnabled = false;
+      recognitionActive = false;
+      clearVoiceCommitTimer();
+      voiceFinalText = "";
+      voiceInterimText = "";
+      setVoiceUI();
       els.voiceBadge.textContent = "Blocked";
-      els.voiceStatus.textContent = "Microphone permission denied. Enable it in your browser settings.";
+      els.voiceBadge.className = "pill pill-amber";
+      setVoiceStatus("Microphone permission denied. Enable it in your browser settings, then retry.");
+      renderVoiceTranscript();
       logEvent("Voice microphone permission denied.", "error");
-    } else if (event.error !== "no-speech" && event.error !== "aborted") {
+    } else if (event.error === "no-speech") {
+      voiceInterimText = "";
+      renderVoiceTranscript();
+      if (voiceEnabled) setVoiceStatus("Listening… say a command or a song name.");
+    } else if (event.error !== "aborted") {
       logEvent(`Voice error: ${event.error}`, "warn");
     }
   };
   recognition.onend = () => {
-    if (voiceEnabled) {
-      try { recognition.start(); } catch (_) { /* already starting */ }
-    }
+    recognitionActive = false;
+    if (!voiceEnabled) return;
+    window.setTimeout(startRecognition, 300);
   };
 }
 
 function toggleVoice() {
   if (!recognition) return;
   voiceEnabled = !voiceEnabled;
-  els.voiceToggleBtn.classList.toggle("listening", voiceEnabled);
-  els.voiceBtnText.textContent = voiceEnabled ? "Stop listening" : "Start listening";
-  els.voiceBadge.textContent = voiceEnabled ? "Listening" : "Ready";
-  els.voiceBadge.className = `pill ${voiceEnabled ? "pill-green" : "pill-muted"}`;
-  els.voiceStatus.textContent = voiceEnabled
-    ? "Listening… say “play”, “next”, “mute”, or “help”."
-    : "Try “next track”, “mute”, or “volume up”.";
+  clearVoiceCommitTimer();
+  voiceFinalText = "";
+  voiceInterimText = "";
+  setVoiceUI();
   if (voiceEnabled) {
-    try {
-      recognition.start();
-      logEvent("Voice control listening.", "executed");
-    } catch (err) {
-      logEvent(`Voice could not start: ${err.message}`, "error");
-    }
+    setVoiceStatus("Listening — say a command; it finishes automatically.");
+    renderVoiceTranscript();
+    startRecognition();
+    logEvent("Voice control listening.", "executed");
   } else {
-    recognition.stop();
+    recognitionActive = false;
+    try { recognition.stop(); } catch (_) { /* already stopped */ }
+    setVoiceStatus("Voice stopped. Your last command stays on screen.");
+    renderVoiceTranscript();
     logEvent("Voice control stopped.");
   }
 }

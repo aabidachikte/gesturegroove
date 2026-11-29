@@ -20,17 +20,20 @@ Control your Spotify playback without touching your phone or keyboard. **Gesture
 
 A single noisy frame can no longer fire an action. Every prediction goes through `backend/gesture_state.py`:
 
-1. **Geometry gate** — a `pinch` is only accepted when thumb and index tips are close (relative to palm size) *and* the other three fingers are extended. A relaxed fist or stray frame is rejected outright.
-2. **Stability** — the same pose must be predicted for `GESTURE_STABLE_FRAMES` consecutive frames before it locks.
-3. **Hysteresis** — keeping a locked pose tolerates a small confidence dip; acquiring a new one needs the full threshold.
-4. **Release to re-arm** — holding a gesture fires exactly once. You must break the pose for `GESTURE_RELEASE_FRAMES` frames before it can fire again.
-5. **Swipe override** — swipes are motion events with their own consistency check and cooldown, and they never fire from a locked pinch.
+1. **Hand-quality gate** — tiny, clipped, or low-confidence landmark sets are discarded before classification, so background noise cannot become a false open palm.
+2. **Explicit finger states** — each finger is measured by joint straightness (`extended` / `partial` / `folded`). Open palm needs all four extended; two fingers needs exactly index + middle; thumbs-up needs all four folded and the thumb raised; pinch needs touching thumb/index tips with the other three fingers straight.
+3. **Stability** — the same pose must be predicted for `GESTURE_STABLE_FRAMES` consecutive frames before it locks.
+4. **Hysteresis** — keeping a locked pose tolerates a small confidence dip; acquiring a new one needs the full threshold.
+5. **Release to re-arm** — holding a gesture fires exactly once. You must break the pose for `GESTURE_RELEASE_FRAMES` frames before it can fire again.
+6. **Motion gate & swipe hold** — static poses do not lock while the hand is moving, and `swipe_left` keeps display priority for ~900 ms so an open palm does not flicker back during or after the swipe.
 
-The UI shows a lock ring while a pose is being confirmed, and the debug fields in `/predict` metadata (`stability`, `stable`, `needs_release`, `rejected_pinch`, `pinch`) make tuning straightforward.
+The UI shows a lock ring while a pose is being confirmed, plus live finger states and pinch ratio. Debug fields in `/predict` metadata (`stability`, `stable`, `needs_release`, `rejected_pinch`, `pose`, `moving`, `swipe_hold`) make tuning straightforward.
 
 ### Voice & keyboard controls
 
-The web UI also supports the Web Speech API (Chrome, Edge, Safari). Say **“play”, “pause”, “next”, “back”, “like”, “mute”, “volume up/down”, “volume to 40”, “shuffle”**, or **“help”**. The on-screen command chips can be clicked as a fallback. Keyboard shortcuts: `Space` play/pause, `←`/`→` skip, `L` like, `M` mute, `V` voice.
+The web UI supports the Web Speech API (Chrome, Edge, Safari). Speech is shown live while you talk, the last phrase stays on screen while listening, and the command finishes automatically after a short pause or final punctuation — no stop button needed between commands.
+
+Say **“play” / “pause” / “resume”**, **“next” / “skip” / “back”**, **“like this song”**, **“mute” / “unmute”**, **“volume up” / “volume down” / “volume to 40” / “louder”**, **“shuffle” / “shuffle on” / “shuffle off”**, or **“help”**. To search and play, say **“play Bohemian Rhapsody”**, **“play the song Starboy by The Weeknd”**, or **“play artist Dua Lipa”**. Spotify is searched for the named track first (with an artist fallback); Demo Mode searches the built-in demo tracks. The clickable command chips work as a fallback. Keyboard shortcuts: `Space` play/pause, `←`/`→` skip, `L` like, `M` mute, `V` voice.
 
 ---
 
@@ -63,7 +66,7 @@ gesturegroove/
 │   ├── config.py              # Environment configuration & gesture mapping
 │   ├── landmarks.py           # Landmark normalization, pinch geometry & swipe tracking
 │   ├── gesture_state.py       # Stability, hysteresis and release-to-re-arm logic
-│   ├── spotify_client.py      # Spotify OAuth 2.0 & Web API playback controls (+ Demo Mode)
+│   ├── spotify_client.py      # Spotify OAuth, playback, search & Demo Mode
 │   ├── main.py                # FastAPI server (/predict, /control, /predict-frame, OAuth, UI)
 │   └── ml/
 │       ├── __init__.py
@@ -77,6 +80,8 @@ gesturegroove/
 │   └── app.js
 ├── tests/
 │   ├── test_landmarks.py
+│   ├── test_gesture_state.py
+│   ├── test_detection_quality.py
 │   ├── test_training.py
 │   └── test_api.py
 ├── data/                      # Collected gesture CSV datasets (gitignored raw files)
