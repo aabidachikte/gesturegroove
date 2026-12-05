@@ -33,9 +33,9 @@ class GestureStabilizer:
         release_frames: int = 3,
         confidence_threshold: float = 0.70,
         hysteresis: float = 0.08,
-        pinch_enter_ratio: float = 0.22,
-        pinch_exit_ratio: float = 0.34,
-        min_finger_straightness: float = 0.45,
+        pinch_enter_ratio: float = 0.20,
+        pinch_exit_ratio: float = 0.30,
+        min_finger_straightness: float = 0.30,
     ) -> None:
         self.stable_frames = max(2, int(stable_frames))
         self.release_frames = max(1, int(release_frames))
@@ -77,8 +77,20 @@ class GestureStabilizer:
         pinch_enter = self.pinch_enter_ratio
         pinch_exit = self.pinch_exit_ratio
         ratio_limit = pinch_exit if state.locked == "pinch" else pinch_enter
-        pinch_valid = (
+        # A firm pinch is valid even with relaxed neighbouring fingers. A looser
+        # pinch still needs the other fingers reasonably straight so a fist does
+        # not read as a pinch. Contact + a forward-pointing index keep this
+        # reliable for natural, non-"OK sign" pinches.
+        other_fingers_ok = (
             metrics["other_straightness"] >= self.min_finger_straightness
+            or metrics["tip_ratio"] <= pinch_enter
+        )
+        pointing = metrics["index_reach"] >= 0.95
+        contact = metrics["contact"] >= 1.0
+        pinch_valid = (
+            other_fingers_ok
+            and pointing
+            and contact
             and metrics["tip_ratio"] <= ratio_limit
         )
 
@@ -163,6 +175,8 @@ class GestureStabilizer:
             "pinch": {
                 "tip_ratio": metrics["tip_ratio"],
                 "tip_distance": metrics["tip_distance"],
+                "index_reach": metrics["index_reach"],
+                "contact": bool(metrics["contact"]),
                 "finger_straightness": metrics["other_straightness"],
                 "valid": bool(pinch_valid),
                 "enter_ratio": pinch_enter,

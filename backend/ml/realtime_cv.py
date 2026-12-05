@@ -20,6 +20,7 @@ def run_realtime(api_url: str, camera_index: int = 0) -> None:
         confidence_threshold=settings.confidence_threshold,
         swipe_threshold=settings.swipe_threshold,
         swipe_window_ms=settings.swipe_window_ms,
+        swipe_cooldown_ms=settings.swipe_cooldown_ms,
     )
     detector = HandLandmarkDetector()
     cap = cv2.VideoCapture(camera_index)

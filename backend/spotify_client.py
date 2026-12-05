@@ -297,8 +297,14 @@ class SpotifyController:
         is_liked = False
         if track_id:
             liked_resp = self._api_request(
-                "GET", "/me/tracks/contains", params={"ids": track_id}
+                "GET",
+                "/me/library/contains",
+                params={"uris": f"spotify:track:{track_id}"},
             )
+            if liked_resp.status_code >= 400:
+                liked_resp = self._api_request(
+                    "GET", "/me/tracks/contains", params={"ids": track_id}
+                )
             if liked_resp.status_code == 200:
                 flags = liked_resp.json()
                 is_liked = bool(flags and flags[0])
@@ -350,7 +356,16 @@ class SpotifyController:
                     "message": "No active track to like.",
                     "current_track": current,
                 }
-            resp = self._api_request("PUT", "/me/tracks", params={"ids": track_id})
+            resp = self._api_request(
+                "PUT", "/me/library", params={"uris": f"spotify:track:{track_id}"}
+            )
+            if resp.status_code >= 400:
+                # Older apps with extended quota still use the legacy endpoint.
+                legacy = self._api_request(
+                    "PUT", "/me/tracks", params={"ids": track_id}
+                )
+                if legacy.status_code < 400:
+                    resp = legacy
             msg = f"Saved '{current['name']}' to Liked Songs."
         elif action == "next_track":
             resp = self._api_request("POST", "/me/player/next")

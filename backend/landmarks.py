@@ -163,16 +163,29 @@ def landmark_quality(points: np.ndarray) -> Dict[str, Any]:
 def pinch_metrics(points: np.ndarray) -> Dict[str, float]:
     """Compute the geometric evidence that the hand is making a real pinch.
 
-    ``tip_ratio`` is the thumb-index tip distance divided by palm size. The other
-    fingers must be extended so a relaxed/closed hand is not mistaken for a pinch.
+    ``tip_ratio`` is the thumb-index tip distance divided by palm size.
+    ``index_reach`` measures whether the index tip still points away from the
+    wrist (pinch) or has curled back toward the palm (fist/relaxed hand). That
+    distinction lets a natural pinch work even when the other fingers are relaxed.
     """
     pts = np.asarray(points, dtype=np.float64).reshape(NUM_LANDMARKS, 3)
-    scale = palm_size(pts)
-    tip_distance = float(np.linalg.norm(pts[THUMB_TIP] - pts[INDEX_TIP]))
+    scale = max(float(np.linalg.norm(pts[0, :2] - pts[MIDDLE_MCP, :2])), 1e-6)
+    # Depth (z) is noisy between frames; pinch is a 2D contact gesture.
+    tip_distance = float(np.linalg.norm(pts[THUMB_TIP, :2] - pts[INDEX_TIP, :2]))
+    wrist_to_tip = float(np.linalg.norm(pts[0, :2] - pts[INDEX_TIP, :2]))
+    wrist_to_mcp = max(float(np.linalg.norm(pts[0, :2] - pts[INDEX_TIP - 3, :2])), 1e-6)
+    # For a true pinch the two tips are the closest contact. In a relaxed hand or
+    # fist, the thumb usually rests against the index DIP/PIP instead, so the
+    # thumb tip is closer to the index DIP than to the index tip.
+    index_dip = float(np.linalg.norm(pts[THUMB_TIP, :2] - pts[INDEX_TIP - 1, :2]))
+    thumb_ip = float(np.linalg.norm(pts[INDEX_TIP, :2] - pts[THUMB_TIP - 1, :2]))
+    tips_are_contact = tip_distance <= 1.30 * min(index_dip, thumb_ip)
     straight = [finger_straightness(pts, chain) for chain in FINGER_CHAINS]
     return {
         "tip_distance": round(tip_distance, 6),
         "tip_ratio": round(tip_distance / scale, 6),
+        "index_reach": round(wrist_to_tip / wrist_to_mcp, 4),
+        "contact": float(tips_are_contact),
         "index_straightness": round(straight[0], 4),
         "other_straightness": round(float(np.mean(straight[1:])), 4),
     }
@@ -180,22 +193,33 @@ def pinch_metrics(points: np.ndarray) -> Dict[str, float]:
 
 def is_true_pinch(
     points: np.ndarray,
-    enter_ratio: float = 0.22,
-    exit_ratio: float = 0.34,
-    min_other_straightness: float = 0.45,
+    enter_ratio: float = 0.20,
+    exit_ratio: float = 0.30,
+    min_other_straightness: float = 0.30,
 ) -> Tuple[bool, Dict[str, float]]:
     """Validate pinch geometry with hysteresis.
 
     ``enter_ratio`` is strict when acquiring a pinch; ``exit_ratio`` is looser so
-    normal hand jitter while holding a pinch does not drop the lock.
+    normal hand jitter while holding a pinch does not drop the lock. The other
+    fingers may be relaxed: ``index_reach`` (tip farther from the wrist than the
+    knuckle) is what separates a pinch from a closed fist.
     """
     metrics = pinch_metrics(points)
-    fingers_ok = metrics["other_straightness"] >= min_other_straightness
+    fingers_ok = (
+        metrics["other_straightness"] >= min_other_straightness
+        or metrics["tip_ratio"] <= enter_ratio
+    )
+    pointing = metrics["index_reach"] >= 0.95
+    contact = metrics["contact"] >= 1.0
     # Both ratios are exposed so the stabiliser can apply hysteresis on release.
     metrics["enter_ratio"] = enter_ratio
     metrics["exit_ratio"] = exit_ratio
     metrics["fingers_ok"] = float(fingers_ok)
-    return fingers_ok and metrics["tip_ratio"] <= enter_ratio, metrics
+    metrics["pointing"] = float(pointing)
+    return (
+        fingers_ok and pointing and contact and metrics["tip_ratio"] <= enter_ratio,
+        metrics,
+    )
 
 
 class SwipeTracker:
@@ -208,14 +232,14 @@ class SwipeTracker:
 
     def __init__(
         self,
-        threshold: float = 0.18,
-        window_ms: int = 700,
-        cooldown_ms: int = 1200,
+        threshold: float = 0.13,
+        window_ms: int = 900,
+        cooldown_ms: int = 1000,
         min_step: float = 0.004,
         min_consistency: float = 0.70,
-        min_samples: int = 4,
-        min_span_ms: int = 150,
-        max_step_ratio: float = 0.50,
+        min_samples: int = 3,
+        min_span_ms: int = 120,
+        max_step_ratio: float = 0.90,
     ) -> None:
         self.threshold = threshold
         self.window_ms = window_ms

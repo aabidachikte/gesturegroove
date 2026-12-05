@@ -9,19 +9,19 @@ Control your Spotify playback without touching your phone or keyboard. **Gesture
 | Gesture | Action | Spotify Web API Behavior |
 | --- | --- | --- |
 | `open_palm` | **Play / Pause** | Toggles playback (`PUT /v1/me/player/play` or `pause`) |
-| `thumbs_up` | **Like Song** | Saves current track to Liked Songs (`PUT /v1/me/tracks`) |
+| `thumbs_up` | **Like Song** | Saves current track to Liked Songs (`PUT /v1/me/library`) |
 | `two_fingers` | **Next Track** | Skips to the next track (`POST /v1/me/player/next`) |
 | `swipe_left` | **Previous Track** | Skips to the previous track (`POST /v1/me/player/previous`) |
 | `pinch` | **Mute / Unmute** | Mutes (`volume_percent=0`) and restores previous volume where supported |
 
-**Exact left-swipe gesture:** open your hand and move it quickly to **your left** (toward your left shoulder). The mirrored camera sees this as a decrease in wrist `x` of at least `0.18` within `700 ms`, with consistent frame-to-frame motion. It triggers **Previous Track**. **Next Track is always two fingers** — that mapping is fixed and is not changed by a right swipe.
+**Exact left-swipe gesture:** open your hand and move it quickly to **your left** (toward your left shoulder). The mirrored camera sees this as a decrease in wrist `x` of at least `0.13` within `900 ms`, with consistent frame-to-frame motion. It triggers **Previous Track**. **Next Track is always two fingers** — that mapping is fixed and is not changed by a right swipe.
 
 ### Noise-free gesture locking
 
 A single noisy frame can no longer fire an action. Every prediction goes through `backend/gesture_state.py`:
 
 1. **Hand-quality gate** — tiny, clipped, or low-confidence landmark sets are discarded before classification, so background noise cannot become a false open palm.
-2. **Explicit finger states** — each finger is measured by joint straightness (`extended` / `partial` / `folded`). Open palm needs all four extended; two fingers needs exactly index + middle; thumbs-up needs all four folded and the thumb raised; pinch needs touching thumb/index tips with the other three fingers straight.
+2. **Explicit finger states** — each finger is measured by joint straightness (`extended` / `partial` / `folded`). Open palm needs all four extended; two fingers needs exactly index + middle; thumbs-up needs all four folded and the thumb raised. Pinch needs the thumb and index tips to be the closest contact with the index pointing away from the palm; the other three fingers may relax.
 3. **Stability** — the same pose must be predicted for `GESTURE_STABLE_FRAMES` consecutive frames before it locks.
 4. **Hysteresis** — keeping a locked pose tolerates a small confidence dip; acquiring a new one needs the full threshold.
 5. **Release to re-arm** — holding a gesture fires exactly once. You must break the pose for `GESTURE_RELEASE_FRAMES` frames before it can fire again.
@@ -127,9 +127,12 @@ All stability knobs live in `.env` (see `.env.example`):
 | `GESTURE_STABLE_FRAMES` | `5` | Consecutive matching frames required before a gesture fires. Raise it if triggers still feel twitchy. |
 | `GESTURE_RELEASE_FRAMES` | `3` | Frames away from the pose before it can fire again. |
 | `GESTURE_HYSTERESIS` | `0.08` | Confidence drop tolerated while a gesture is locked. |
-| `PINCH_ENTER_RATIO` | `0.22` | Max thumb–index tip distance ÷ palm size to *acquire* a pinch. Lower = stricter. |
-| `PINCH_EXIT_RATIO` | `0.34` | Looser release threshold to avoid dropping a valid pinch. |
-| `MIN_FINGER_STRAIGHTNESS` | `0.45` | How extended the other fingers must be for a valid pinch. |
+| `SWIPE_THRESHOLD` | `0.13` | Horizontal wrist travel (fraction of frame width) needed for a left swipe. Lower = easier to trigger. |
+| `SWIPE_WINDOW_MS` | `900` | Time window in which the swipe travel must happen. |
+| `SWIPE_COOLDOWN_MS` | `1000` | Minimum time between swipe triggers; also prevents one long swipe from firing twice. |
+| `PINCH_ENTER_RATIO` | `0.20` | Max thumb–index tip distance ÷ palm size to *acquire* a pinch. Lower = stricter. |
+| `PINCH_EXIT_RATIO` | `0.30` | Looser release threshold to avoid dropping a valid pinch. |
+| `MIN_FINGER_STRAIGHTNESS` | `0.30` | Soft requirement for the other fingers; a firm tip-to-tip pinch is valid even when they are relaxed. |
 
 #### Spotify won't connect?
 

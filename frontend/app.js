@@ -261,10 +261,14 @@ async function sendControl(action, options = {}) {
       return;
     }
     renderTrack(data.current_track);
-    if (data.status === "cooldown") {
+    const label = source === "voice" ? "Voice" : source === "gesture" ? "Gesture" : "Manual";
+    if (data.status === "executed") {
+      logEvent(`${label}: ${data.message}`, "executed");
+    } else if (data.status === "cooldown") {
       logEvent(data.message, "warn");
     } else {
-      logEvent(`${source === "voice" ? "Voice" : source === "gesture" ? "Gesture" : "Manual"}: ${data.message}`, "executed");
+      const kind = data.status === "error" || data.status === "auth_required" ? "error" : "warn";
+      logEvent(`${label}: ${data.message || data.status}`, kind);
     }
   } catch (err) {
     logEvent(`Control request failed: ${err.message}`, "error");
@@ -339,8 +343,8 @@ function renderPrediction(pred) {
     els.gestureHint.textContent = "Locked — release to re-arm";
     els.lockStatus.textContent = "Locked in. Release the pose to trigger again.";
   } else if (meta.rejected_pinch) {
-    els.gestureHint.textContent = "Pinch needs open fingers";
-    els.lockStatus.textContent = "Middle, ring and pinky must be straight.";
+    els.gestureHint.textContent = "Pinch: touch thumb + index tips";
+    els.lockStatus.textContent = "Keep the index pointing away from your palm; other fingers can relax.";
   } else if (gesture !== "none") {
     els.gestureHint.textContent = "Hold steady to lock";
     els.lockStatus.textContent = `Hold ${pretty(gesture)} steady to lock it in…`;

@@ -62,7 +62,7 @@ GESTURE_HELP: Dict[str, str] = {
     "thumbs_up": "Thumb raised, all four fingers folded.",
     "two_fingers": "Index + middle straight, ring + pinky folded.",
     "swipe_left": "Open hand, move left quickly — previous track.",
-    "pinch": "Thumb + index tips touching, middle/ring/pinky straight.",
+    "pinch": "Touch thumb + index tips, index pointing away from the palm.",
 }
 
 
@@ -80,6 +80,7 @@ class Settings:
     cooldown_seconds: float
     swipe_threshold: float
     swipe_window_ms: int
+    swipe_cooldown_ms: int
     stable_frames: int
     release_frames: int
     confidence_hysteresis: float
@@ -119,14 +120,15 @@ def load_settings() -> Settings:
         model_path=model_path,
         confidence_threshold=float(os.getenv("GESTURE_CONFIDENCE_THRESHOLD", "0.70")),
         cooldown_seconds=float(os.getenv("GESTURE_COOLDOWN_SECONDS", "1.5")),
-        swipe_threshold=float(os.getenv("SWIPE_THRESHOLD", "0.18")),
-        swipe_window_ms=int(os.getenv("SWIPE_WINDOW_MS", "700")),
+        swipe_threshold=float(os.getenv("SWIPE_THRESHOLD", "0.13")),
+        swipe_window_ms=int(os.getenv("SWIPE_WINDOW_MS", "900")),
+        swipe_cooldown_ms=int(os.getenv("SWIPE_COOLDOWN_MS", "1000")),
         stable_frames=max(2, int(os.getenv("GESTURE_STABLE_FRAMES", "5"))),
         release_frames=max(1, int(os.getenv("GESTURE_RELEASE_FRAMES", "3"))),
         confidence_hysteresis=float(os.getenv("GESTURE_HYSTERESIS", "0.08")),
-        pinch_enter_ratio=float(os.getenv("PINCH_ENTER_RATIO", "0.22")),
-        pinch_exit_ratio=float(os.getenv("PINCH_EXIT_RATIO", "0.34")),
-        min_finger_straightness=float(os.getenv("MIN_FINGER_STRAIGHTNESS", "0.45")),
+        pinch_enter_ratio=float(os.getenv("PINCH_ENTER_RATIO", "0.20")),
+        pinch_exit_ratio=float(os.getenv("PINCH_EXIT_RATIO", "0.30")),
+        min_finger_straightness=float(os.getenv("MIN_FINGER_STRAIGHTNESS", "0.30")),
         host=os.getenv("HOST", "127.0.0.1"),
         port=int(os.getenv("PORT", "8000")),
     )

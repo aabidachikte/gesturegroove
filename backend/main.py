@@ -142,6 +142,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         confidence_threshold=cfg.confidence_threshold,
         swipe_threshold=cfg.swipe_threshold,
         swipe_window_ms=cfg.swipe_window_ms,
+        swipe_cooldown_ms=cfg.swipe_cooldown_ms,
         stable_frames=cfg.stable_frames,
         release_frames=cfg.release_frames,
         hysteresis=cfg.confidence_hysteresis,

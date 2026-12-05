@@ -32,10 +32,11 @@ def _dist(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a[:2] - b[:2]))
 
 
-def pose_diagnostics(points: np.ndarray, pinch_enter_ratio: float = 0.22) -> Dict[str, Any]:
+def pose_diagnostics(points: np.ndarray, pinch_enter_ratio: float = 0.20) -> Dict[str, Any]:
     """Expose the raw geometry behind a prediction for tuning and UI feedback."""
     states, straightness = finger_states(points)
     scale = max(palm_size(points), 1e-4)
+    xy = np.asarray(points, dtype=np.float64)[:, :2]
     thumb_raised = bool(
         points[4][1] < points[5][1] - 0.50 * scale
         and _dist(points[4], points[5]) / scale > 0.42
@@ -46,6 +47,15 @@ def pose_diagnostics(points: np.ndarray, pinch_enter_ratio: float = 0.22) -> Dic
         "finger_straightness": [round(float(v), 3) for v in straightness],
         "thumb_raised": thumb_raised,
         "pinch_ratio": round(_dist(points[4], points[8]) / scale, 4),
+        "pinch_index_reach": round(
+            float(np.linalg.norm(xy[0] - xy[8]))
+            / max(float(np.linalg.norm(xy[0] - xy[5])), 1e-6),
+            4,
+        ),
+        "pinch_contact": bool(
+            _dist(points[4], points[8])
+            <= 1.30 * min(_dist(points[4], points[7]), _dist(points[8], points[3]))
+        ),
         "pinch_limit": pinch_enter_ratio,
         "hand_quality": landmark_quality(points),
     }
@@ -54,9 +64,11 @@ def pose_diagnostics(points: np.ndarray, pinch_enter_ratio: float = 0.22) -> Dic
 def heuristic_classify(points: np.ndarray) -> Tuple[str, float, Dict[str, float]]:
     """Classify a hand from explicit finger states, not loose distance ratios.
 
-    The four non-thumb fingers are measured by joint straightness. This keeps
-    pinch (folded index + three extended fingers), thumbs-up (four folded fingers
-    + raised thumb), two fingers, and open palm geometrically distinct.
+    The four non-thumb fingers are measured by joint straightness. A pinch only
+    needs the thumb and index tips to touch while the index still points away
+    from the palm; the remaining fingers are free to relax. That keeps pinch
+    reachable for a natural hand while still separating it from a fist and a
+    thumbs-up (where the thumb is far from the index tip).
     """
     stats = pose_diagnostics(points)
     states = stats["finger_states"]
@@ -64,11 +76,15 @@ def heuristic_classify(points: np.ndarray) -> Tuple[str, float, Dict[str, float]
     folded = [state == "folded" for state in states]
     any_partial = any(state == "partial" for state in states)
     thumb_raised = stats["thumb_raised"]
-    pinch_ok = stats["pinch_ratio"] < 0.22
+    pinch_ok = (
+        stats["pinch_ratio"] <= 0.20
+        and stats["pinch_index_reach"] >= 0.95
+        and stats["pinch_contact"]
+    )
 
-    # Order matters: touching thumb/index tips plus three straight fingers is a
-    # pinch regardless of how the index PIP joint happens to be angled.
-    if pinch_ok and all(extended[1:]):
+    # Order matters: touching thumb/index tips with a forward-pointing index is
+    # a pinch regardless of how the other fingers are curled.
+    if pinch_ok:
         gesture, conf = "pinch", 0.88
     elif thumb_raised and all(folded):
         gesture, conf = "thumbs_up", 0.87
@@ -97,20 +113,22 @@ class GestureClassifier:
         self,
         model_path: Path,
         confidence_threshold: float = 0.70,
-        swipe_threshold: float = 0.18,
-        swipe_window_ms: int = 700,
+        swipe_threshold: float = 0.13,
+        swipe_window_ms: int = 900,
+        swipe_cooldown_ms: int = 1000,
         stable_frames: int = 5,
         release_frames: int = 3,
         hysteresis: float = 0.08,
-        pinch_enter_ratio: float = 0.22,
-        pinch_exit_ratio: float = 0.34,
-        min_finger_straightness: float = 0.45,
+        pinch_enter_ratio: float = 0.20,
+        pinch_exit_ratio: float = 0.30,
+        min_finger_straightness: float = 0.30,
     ) -> None:
         self.model_path = Path(model_path)
         self.confidence_threshold = confidence_threshold
         self.swipe_tracker = SwipeTracker(
             threshold=swipe_threshold,
             window_ms=swipe_window_ms,
+            cooldown_ms=swipe_cooldown_ms,
         )
         self.stabilizer = GestureStabilizer(
             stable_frames=stable_frames,
@@ -193,7 +211,7 @@ class GestureClassifier:
             gesture, confidence, prob_map = heuristic_classify(points)
 
         # A swipe must be an intentional motion, not a pinch being dragged around.
-        swipe_detected = direction == "left" and gesture in ("open_palm", "neutral")
+        swipe_detected = direction == "left" and gesture not in ("pinch", "thumbs_up")
         if swipe_detected or swipe_hold_active:
             self._swipe_hold_until[session_id] = now_ms + 900
 
